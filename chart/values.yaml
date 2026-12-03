@@ -1,0 +1,64 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/weftplane/weftplane-registry
+  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Container default is :9443 (design-registry.md §9); the T0 profile keeps
+# :8080 with TLS off — T0 runs without the platform CA (documented delta).
+# Rendered as the PORT env so the process and probes agree.
+containerPort: 8080
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# TLS: when secretRef is set, WEFTPLANE_TLS_CERT / WEFTPLANE_TLS_KEY are
+# injected from keys tls-cert / tls-key and the listener serves HTTPS on
+# containerPort. Leave off for the T0 profile (TLS terminated upstream).
+tls:
+  secretRef: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+
+# --- Backend wiring (docs/design-registry.md §4, §6) ---
+# The server runs on in-memory seams until a backend and/or Postgres DSN is
+# configured here. Dev values follow the platform marking pattern:
+# dev only, not a secret.
+backend:
+  # memory | distribution (the T0 dev OCI registry is weftplane-oci:5000)
+  kind: memory
+  # Base URL of the distribution-compatible backend.
+  url: ""
+  # dev only, not a secret — replaced by backend.existingSecret in prod
+  username: ""
+  # dev only, not a secret — replaced by backend.existingSecret in prod
+  password: ""
+  # Secret with keys backend-username / backend-password; when set it
+  # overrides the inline dev values.
+  existingSecret: ""
+
+postgres:
+  # Postgres DSN for the registry schema (migrations/001_registry_schema.sql
+  # must be applied). Example dev DSN (marked, see platform dev manifests):
+  # postgres://weftplane:dev-only-not-a-secret@postgres-dev:5432/weftplane?sslmode=disable
+  # dev only, not a secret — replaced by existingSecret in prod.
+  # Production DSNs must NOT copy sslmode=disable — require TLS to Postgres.
+  dsn: ""
+  # Secret providing the DSN; overrides the inline dev value.
+  existingSecret: ""
+  existingSecretKey: dsn
+

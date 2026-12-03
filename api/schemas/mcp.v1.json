@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weftplane.io/schemas/registry/mcp.v1.json",
+  "title": "Weftplane MCP server descriptor (C3 v1)",
+  "description": "Envelope plus MCP spec per design-registry.md §3.4. Strict: unknown fields are rejected (D-reg-09).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "type", "spec"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "type": { "const": "mcp" },
+    "spec": { "$ref": "#/$defs/mcpSpec" }
+  },
+  "$defs": {
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "email": { "type": "string", "maxLength": 320 }
+      }
+    },
+    "mcpSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "transport"],
+      "properties": {
+        "name": { "$ref": "#/$defs/name" },
+        "version": { "$ref": "#/$defs/semver" },
+        "description": { "type": "string", "maxLength": 2048 },
+        "license": { "type": "string", "maxLength": 128 },
+        "authors": { "type": "array", "items": { "$ref": "#/$defs/author" } },
+        "labels": { "$ref": "#/$defs/labels" },
+        "transport": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["stdio", "sse", "streamable-http"] },
+            "endpoint": { "type": "string", "maxLength": 2048 },
+            "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          },
+          "allOf": [
+            {
+              "description": "Mirrors the Go validator: stdio requires command; remote types require endpoint. Extra fields of the other kind are tolerated (Go does not reject them).",
+              "if": { "properties": { "type": { "const": "stdio" } } },
+              "then": { "required": ["command"] }
+            },
+            {
+              "if": { "properties": { "type": { "enum": ["sse", "streamable-http"] } } },
+              "then": { "required": ["endpoint"] }
+            }
+          ]
+        },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "description": { "type": "string" },
+              "inputSchema": { "description": "A JSON Schema document; internal shape is JSON Schema's business." }
+            }
+          }
+        },
+        "container": { "type": "string", "maxLength": 512 },
+        "annotations": { "$ref": "#/$defs/annotations" }
+      }
+    },
+    "name": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "semver": {
+      "description": "SemVer 2.0.0 without a leading 'v' (§3.4).",
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "labels": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 63 }
+    },
+    "annotations": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "maxLength": 1024 },
+      "propertyNames": { "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" }
+    }
+  }
+}

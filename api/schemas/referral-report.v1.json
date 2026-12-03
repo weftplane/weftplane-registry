@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weftplane.io/schemas/registry/referral-report.v1.json",
+  "title": "Weftplane referral validation report (C3 v1)",
+  "description": "Shape of the validation report blob stored verbatim in publish_sessions.validation_report and digested into the manifest annotation io.weftplane.referral-report (§5.1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "status", "checked_at", "workspace", "references", "failures"],
+  "properties": {
+    "schema": { "const": "weftplane.referral-report.v1" },
+    "status": { "enum": ["passed", "failed"] },
+    "checked_at": { "type": "string", "format": "date-time" },
+    "workspace": { "type": "string", "minLength": 1 },
+    "references": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["index", "kind", "name", "status"],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0 },
+          "kind": { "enum": ["tool", "mcp", "skill", "prompt", "subAgent"] },
+          "name": { "type": "string", "minLength": 1 },
+          "requested": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "propertyNames": { "enum": ["version", "digest"] }
+          },
+          "status": { "enum": ["resolved", "missing", "missing-version", "digest-mismatch", "tombstoned", "external"] },
+          "resolvedVersion": { "type": "string" },
+          "resolvedDigest": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "failures": { "type": "integer", "minimum": 0 }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": { "properties": { "failures": { "const": 0 } } }
+    },
+    {
+      "if": { "properties": { "status": { "const": "failed" } } },
+      "then": { "properties": { "failures": { "type": "integer", "minimum": 1 } } }
+    }
+  ]
+}

@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-registry.fullname" . }}
+  labels:
+    {{- include "weftplane-registry.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-registry.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-registry.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false # skeleton makes zero API calls
+      securityContext: # pod-level hardening; matches distroless nonroot UID/GID
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            # Container defaults to :9443; the T0 profile pins :8080 here so
+            # the process, probes, and Service agree.
+            - name: PORT
+              value: {{ .Values.containerPort | quote }}
+            - name: REGISTRY_BACKEND_KIND
+              value: {{ .Values.backend.kind | quote }}
+            {{- if .Values.backend.url }}
+            - name: REGISTRY_BACKEND_URL
+              value: {{ .Values.backend.url | quote }}
+            {{- end }}
+            {{- if .Values.backend.existingSecret }}
+            - name: REGISTRY_BACKEND_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.existingSecret | quote }}
+                  key: backend-username
+            - name: REGISTRY_BACKEND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.existingSecret | quote }}
+                  key: backend-password
+            {{- else }}
+            {{- if .Values.backend.username }}
+            - name: REGISTRY_BACKEND_USERNAME
+              value: {{ .Values.backend.username | quote }}
+            {{- end }}
+            {{- if .Values.backend.password }}
+            - name: REGISTRY_BACKEND_PASSWORD
+              value: {{ .Values.backend.password | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.postgres.existingSecret }}
+            - name: REGISTRY_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: {{ .Values.postgres.existingSecretKey | quote }}
+            {{- else if .Values.postgres.dsn }}
+            - name: REGISTRY_DSN
+              value: {{ .Values.postgres.dsn | quote }}
+            {{- end }}
+            {{- if .Values.tls.secretRef }}
+            - name: WEFTPLANE_TLS_CERT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.tls.secretRef | quote }}
+                  key: tls-cert
+            - name: WEFTPLANE_TLS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.tls.secretRef | quote }}
+                  key: tls-key
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: http
+              scheme: {{ if .Values.tls.secretRef }}HTTPS{{ else }}HTTP{{ end }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: http
+              scheme: {{ if .Values.tls.secretRef }}HTTPS{{ else }}HTTP{{ end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

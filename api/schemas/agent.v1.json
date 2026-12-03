@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weftplane.io/schemas/registry/agent.v1.json",
+  "title": "Weftplane agent descriptor (C3 v1)",
+  "description": "Envelope plus agent spec per design-registry.md §3.4. Strict: unknown fields are rejected (D-reg-09).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "type", "spec"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "type": { "const": "agent" },
+    "spec": { "$ref": "#/$defs/agentSpec" }
+  },
+  "$defs": {
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "email": { "type": "string", "maxLength": 320 }
+      }
+    },
+    "toolReferral": {
+      "description": "Tools are external capabilities: a version pin is allowed, a digest is never accepted (D-reg-08).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": { "const": "tool" },
+        "name": { "type": "string", "minLength": 1, "pattern": "^[^\\x00-\\x1f\\x7f]*$" },
+        "version": { "$ref": "#/$defs/semver" }
+      }
+    },
+    "mcpReferral": { "$ref": "#/$defs/pinnedReferral", "properties": { "kind": { "const": "mcp" } } },
+    "skillReferral": { "$ref": "#/$defs/pinnedReferral", "properties": { "kind": { "const": "skill" } } },
+    "promptReferral": { "$ref": "#/$defs/pinnedReferral", "properties": { "kind": { "const": "prompt" } } },
+    "subAgentReferral": { "$ref": "#/$defs/pinnedReferral", "properties": { "kind": { "const": "subAgent" } } },
+    "pinnedReferral": {
+      "description": "Artifact referral: name plus a version or digest pin.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": { "type": "string" },
+        "name": { "$ref": "#/$defs/name" },
+        "version": { "$ref": "#/$defs/semver" },
+        "digest": { "$ref": "#/$defs/sha256" }
+      },
+      "anyOf": [
+        { "required": ["version"] },
+        { "required": ["digest"] }
+      ]
+    },
+    "modelRequirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "providers": { "type": "array", "items": { "type": "string" } },
+        "minContextTokens": { "type": "integer", "minimum": 0 },
+        "capabilities": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "agentSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "instructionsDigest"],
+      "properties": {
+        "name": { "$ref": "#/$defs/name" },
+        "version": { "$ref": "#/$defs/semver" },
+        "description": { "type": "string", "maxLength": 2048 },
+        "license": { "type": "string", "maxLength": 128 },
+        "authors": { "type": "array", "items": { "$ref": "#/$defs/author" } },
+        "labels": { "$ref": "#/$defs/labels" },
+        "model": { "$ref": "#/$defs/modelRequirements" },
+        "references": {
+          "description": "Buckets are kind-checked: an entry's kind must match its bucket (§3.4). Each bucket is capped at 100 items; the Go validator additionally caps referrals across all buckets at 100 total (MaxReferrals).",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tools": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/toolReferral" } },
+            "mcp": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/mcpReferral" } },
+            "skills": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/skillReferral" } },
+            "prompts": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/promptReferral" } },
+            "subAgents": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/subAgentReferral" } }
+          }
+        },
+        "io": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input": { "$ref": "#/$defs/jsonSchema" },
+            "output": { "$ref": "#/$defs/jsonSchema" }
+          }
+        },
+        "instructionsDigest": { "$ref": "#/$defs/sha256" },
+        "evals": {
+          "description": "Evals layer index; entry shape under-specified in v0.x and left opaque.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "datasets": { "type": "array" },
+            "suites": { "type": "array" }
+          }
+        },
+        "annotations": { "$ref": "#/$defs/annotations" }
+      }
+    },
+    "name": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "semver": {
+      "description": "SemVer 2.0.0 without a leading 'v' (§3.4).",
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "labels": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength": 63 }
+    },
+    "annotations": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "maxLength": 1024 },
+      "propertyNames": { "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$" }
+    },
+    "jsonSchema": {
+      "description": "A JSON Schema document; internal shape is JSON Schema's business."
+    }
+  }
+}

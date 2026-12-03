@@ -1,0 +1,981 @@
+# Weftplane Registry — C2 REST API (design-registry.md §5.2)
+#
+# Hand-authored; regenerate from this file when a generator is introduced.
+#
+# Authentication is forwarded-context headers (names recorded
+# in design-core §7.3). Errors are RFC 9457 problem+json with type
+# URIs under https://weftplane.io/problems/registry/.
+openapi: 3.1.0
+info:
+  title: Weftplane Registry
+  version: 0.2.0
+  description: |
+    OCI artifact registry for agents, MCP servers, skills, and prompts (C2).
+    Publish is a three-step session flow (validate -> manifest -> commit).
+    Reads are visibility-scoped to the caller's workspace plus active grants
+    plus globally verified/featured artifacts. Not-found responses are
+    byte-identical for absent and invisible resources (no existence oracle).
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: health
+  - name: catalog
+  - name: publish
+  - name: curation
+  - name: sharing
+  - name: resolution
+  - name: admin
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      summary: Liveness
+      operationId: getHealthz
+      responses:
+        "200":
+          description: Service is up (text/plain "ok")
+          content:
+            text/plain:
+              schema: { type: string, enum: [ok] }
+  /readyz:
+    get:
+      tags: [health]
+      summary: Readiness (pings the OCI backend)
+      operationId: getReadyz
+      responses:
+        "200":
+          description: Ready
+          content:
+            text/plain:
+              schema: { type: string, enum: [ok] }
+        "503":
+          $ref: "#/components/responses/BackendDown"
+
+  /v1/search:
+    get:
+      tags: [catalog]
+      summary: Search visible artifacts
+      description: Requires any role. Scored 3 exact / 2 prefix / 1 substring; relevance-sorted with strict-after cursors.
+      operationId: search
+      parameters:
+        - { $ref: "#/components/parameters/Q" }
+        - { $ref: "#/components/parameters/Type" }
+        - { $ref: "#/components/parameters/Curation" }
+        - { $ref: "#/components/parameters/Label" }
+        - { $ref: "#/components/parameters/SigVerified" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Page of results with facets
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/artifacts/{artifactId}:
+    get:
+      tags: [catalog]
+      summary: Artifact detail
+      description: Includes the latest version, recent versions, descriptor (fetched from the backend; omitted in degraded mode), readme, referrals, verification, curation, and (admin-only) share grants.
+      operationId: getArtifact
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+      responses:
+        "200":
+          description: Artifact detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArtifactDetail" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/artifacts/{artifactId}/versions:
+    get:
+      tags: [catalog]
+      summary: List versions (newest first)
+      operationId: listVersions
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: Version page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VersionPage" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/artifacts/{artifactId}/versions/{version}/verification:
+    get:
+      tags: [catalog]
+      summary: Verification record for one version
+      description: Returns null (JSON null body) when no verification has been recorded.
+      operationId: getVerification
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+        - { $ref: "#/components/parameters/Version" }
+      responses:
+        "200":
+          description: Verification record or null
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Verification" }
+                  - { type: "null" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/workspaces/{ws}/publish/sessions:
+    post:
+      tags: [publish]
+      summary: Create a publish session (validate step)
+      description: |
+        Publisher/admin in the path workspace only. Parses the descriptor
+        strictly, resolves referrals scoped to the publishing workspace,
+        enforces publish quotas (429 carries Retry-After and quotaKey), and
+        returns the session plus push plan. 30-minute TTL.
+      operationId: createPublishSession
+      parameters:
+        - { $ref: "#/components/parameters/WorkspacePath" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SessionCreateRequest" }
+      responses:
+        "201":
+          description: Session created (state validating)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionCreateResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/publish/sessions/{id}:
+    get:
+      tags: [publish]
+      summary: Get a publish session
+      description: Publisher/admin; sessions from other workspaces are 404 (no cross-workspace oracle).
+      operationId: getPublishSession
+      parameters:
+        - { $ref: "#/components/parameters/SessionId" }
+      responses:
+        "200":
+          description: The session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionEnvelope" }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [publish]
+      summary: Cancel a publish session
+      description: Only while validating or validated; otherwise 409 session-state.
+      operationId: cancelPublishSession
+      parameters:
+        - { $ref: "#/components/parameters/SessionId" }
+      responses:
+        "200":
+          description: Cancelled (state failed)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionEnvelope" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/publish/sessions/{id}/manifest:
+    put:
+      tags: [publish]
+      summary: Attach the pushed manifest (validate step 2)
+      description: |
+        Publisher/admin. Verifies the manifest exists in the backend at the
+        reported digest, that its config blob matches the session spec
+        digest, reconciles the manifest against the C3 spec (§3.4-§3.5), and
+        checks blob presence plus layer/total quotas. Moves validating -> validated.
+      operationId: attachPublishManifest
+      parameters:
+        - { $ref: "#/components/parameters/SessionId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ManifestAttachRequest" }
+      responses:
+        "200":
+          description: Manifest attached (state validated)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionEnvelope" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/publish/sessions/{id}/commit:
+    post:
+      tags: [publish]
+      summary: Commit the version (publish step 3)
+      description: |
+        Publisher/admin. Pushes the immutable version tag then channel tags
+        via the adapter, commits the catalog row (arbiter), records the
+        cosign verification hook, and marks the session committed. Supports
+        Idempotency-Key replay (same status + body). 409 version-conflict
+        carries the existing digest.
+      operationId: commitPublishSession
+      parameters:
+        - { $ref: "#/components/parameters/SessionId" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommitRequest" }
+      responses:
+        "201":
+          description: Committed version
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CommitResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/artifacts/{artifactId}/curation:
+    get:
+      tags: [curation]
+      summary: Curation state with history
+      operationId: getCuration
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+      responses:
+        "200":
+          description: Curation state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CurationState" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [curation]
+      summary: Transition curation status
+      description: Role gate (S-reg-3.7) and graph gate before preconditions; 422 carries policy-pending / validation-failed.
+      operationId: transitionCuration
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CurationTransitionRequest" }
+      responses:
+        "200":
+          description: New status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CurationTransitionResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/artifacts/{artifactId}/share:
+    get:
+      tags: [sharing]
+      summary: List share grants (approver/admin)
+      operationId: listShareGrants
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+      responses:
+        "200":
+          description: Grants
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantList" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [sharing]
+      summary: Create a share grant (approver/admin)
+      operationId: createShareGrant
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ShareGrantRequest" }
+      responses:
+        "201":
+          description: Grant created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShareGrantCreated" }
+        default: { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [sharing]
+      summary: Revoke a share grant (approver/admin)
+      operationId: revokeShareGrant
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+        - name: grantId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: string, format: uuid }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/resolve:
+    get:
+      tags: [resolution]
+      summary: Resolve an artifact reference
+      description: |
+        Any role. Exactly one of version/digest/channel. Deployers resolve
+        through read-or-deploy visibility. 410 tombstoned carries reason and
+        tombstonedBy.
+      operationId: resolve
+      parameters:
+        - { $ref: "#/components/parameters/Type" }
+        - name: name
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/ArtifactName" }
+        - name: version
+          in: query
+          schema: { $ref: "#/components/schemas/Semver" }
+        - name: digest
+          in: query
+          schema: { $ref: "#/components/schemas/Digest" }
+        - name: channel
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Resolution
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResolveResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/pull-credentials:
+    post:
+      tags: [resolution]
+      summary: Mint pull credentials for a resolved artifact
+      description: |
+        Any role; gated off in degraded mode. Distribution-class backends
+        return mode=platform-managed with a 15-minute expiry; ECR/Harbor
+        adapters mint native short-lived tokens.
+      operationId: pullCredentials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PullCredentialsRequest" }
+      responses:
+        "201":
+          description: Credential hint
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullCredentialsResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/workspaces/{ws}/quotas:
+    get:
+      tags: [admin]
+      summary: Workspace publish quotas and usage
+      description: Admin in the path workspace only.
+      operationId: getQuotas
+      parameters:
+        - { $ref: "#/components/parameters/WorkspacePath" }
+      responses:
+        "200":
+          description: Quotas and usage
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Quotas" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/admin/tombstones:
+    post:
+      tags: [admin]
+      summary: Tombstone an artifact version (admin)
+      description: Reason must be security, license, author-request, admin, or retention.
+      operationId: createTombstone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TombstoneRequest" }
+      responses:
+        "201":
+          description: Tombstoned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [artifactId]
+                properties:
+                  artifactId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+        default: { $ref: "#/components/responses/Problem" }
+    get:
+      tags: [admin]
+      summary: Fetch a tombstone (admin)
+      operationId: getTombstone
+      parameters:
+        - name: artifactId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: versionId
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Tombstone
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Tombstone" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/admin/policy-state:
+    post:
+      tags: [admin]
+      summary: Set version policy state
+      description: "Core service identity only (X-Weftplane-Service: core)."
+      operationId: setPolicyState
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicyStateRequest" }
+      responses:
+        "200":
+          description: New state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyStateResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    forwardedContext:
+      type: apiKey
+      in: header
+      description: Forwarded identity headers (names per design-core §7.3) — see components.headers.
+  parameters:
+    ArtifactId:
+      name: artifactId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SessionId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    WorkspacePath:
+      name: ws
+      in: path
+      required: true
+      description: Workspace UUID; must equal the forwarded X-Weftplane-Workspace-Id (403 otherwise).
+      schema: { type: string, format: uuid }
+    Version:
+      name: version
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Semver" }
+    Q:
+      name: q
+      in: query
+      schema: { type: string, maxLength: 256 }
+    Type:
+      name: type
+      in: query
+      schema: { $ref: "#/components/schemas/ArtifactType" }
+    Curation:
+      name: curation
+      in: query
+      schema: { type: string, enum: [community, reviewed, verified, featured, deprecated] }
+    Label:
+      name: label
+      in: query
+      description: repeatable; all given labels must match (conjunctive)
+      style: form
+      explode: true
+      schema:
+        type: array
+        items: { type: string }
+    SigVerified:
+      name: sig
+      in: query
+      schema: { type: string, enum: [verified] }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque signed cursor; tampering yields 422 validation-failed.
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema: { type: string, maxLength: 128 }
+  headers:
+    X-Request-Id:
+      description: Echoed request id or a fresh UUID.
+      schema: { type: string }
+    X-Weftplane-Degraded:
+      description: Present and set to catalog-only while the OCI backend is unreachable; writes return 503.
+      schema: { type: string, enum: [catalog-only] }
+    Retry-After:
+      description: Seconds until the publish rate window resets (or 300 for open-session cap).
+      schema: { type: string }
+    X-Weftplane-Workspace-Id:
+      description: Forwarded workspace UUID.
+      schema: { type: string, format: uuid }
+    X-Weftplane-Role:
+      description: Forwarded role — viewer, deployer, publisher, approver, admin, auditor.
+      schema: { type: string, enum: [viewer, deployer, publisher, approver, admin, auditor] }
+    X-Weftplane-Actor-Id:
+      description: Forwarded actor id.
+      schema: { type: string }
+    X-Weftplane-Actor-Type:
+      description: Forwarded actor type (user|service).
+      schema: { type: string }
+    X-Weftplane-Service:
+      description: SPIFFE service identity behind the mesh; allowlisted (core, gate).
+      schema: { type: string }
+  responses:
+    Problem:
+      description: RFC 9457 problem+json (all non-2xx registry errors)
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    BackendDown:
+      description: OCI backend unavailable
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    ArtifactType:
+      type: string
+      enum: [agent, mcp, skill, prompt]
+    ArtifactName:
+      type: string
+      description: DNS-label artifact name (C3 §3.3).
+      minLength: 3
+      maxLength: 63
+      pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    Semver:
+      type: string
+      description: SemVer 2.0.0 without leading v (C3 §3.4).
+      pattern: "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
+    Digest:
+      type: string
+      pattern: "^sha256:[a-f0-9]{64}$"
+    PolicyState:
+      type: string
+      enum: [clear, pending]
+    Problem:
+      type: object
+      description: RFC 9457 problem; extension members (existingDigest, quotaKey, stage, report, errors, reason, tombstonedBy) appear per error class.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          description: One of the registry problem slugs, e.g. https://weftplane.io/problems/registry/not-found.
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        existingDigest: { $ref: "#/components/schemas/Digest" }
+        quotaKey: { type: string, enum: [publishes_per_hour, max_open_sessions] }
+        stage: { type: string, enum: [shape, referrals] }
+        report: { $ref: "#/components/schemas/ReferralReport" }
+        errors:
+          description: validation-failed field errors.
+          type: array
+          items:
+            type: object
+            required: [field, rule]
+            properties:
+              field: { type: string }
+              rule: { type: string }
+              detail: { type: string }
+        reason: { type: string }
+        tombstonedBy: { type: string }
+    Version:
+      type: object
+      required: [id, version, digest, manifestMediaType, configDigest, sizeBytes, layerCount, publishedBy, publishedAt, policyState]
+      properties:
+        id: { type: string, format: uuid }
+        artifactId: { type: string, format: uuid }
+        version: { $ref: "#/components/schemas/Semver" }
+        digest: { $ref: "#/components/schemas/Digest" }
+        manifestMediaType: { type: string, const: application/vnd.oci.image.manifest.v1+json }
+        configDigest: { $ref: "#/components/schemas/Digest" }
+        sizeBytes: { type: integer, minimum: 0 }
+        layerCount: { type: integer, minimum: 0, maximum: 8 }
+        publishedBy: { type: string }
+        publishedAt: { type: string, format: date-time }
+        policyState: { $ref: "#/components/schemas/PolicyState" }
+        channels:
+          type: array
+          items: { type: string }
+    VersionPage:
+      type: object
+      required: [versions]
+      properties:
+        versions:
+          type: array
+          items: { $ref: "#/components/schemas/Version" }
+        nextCursor: { type: string }
+    SearchResponse:
+      type: object
+      required: [results, facets]
+      properties:
+        results:
+          type: array
+          items:
+            type: object
+            required: [id, type, name, workspaceId, deprecated, latest, curation, score]
+            properties:
+              id: { type: string, format: uuid }
+              type: { $ref: "#/components/schemas/ArtifactType" }
+              name: { $ref: "#/components/schemas/ArtifactName" }
+              workspaceId: { type: string, format: uuid }
+              description: { type: string }
+              deprecated: { type: boolean }
+              latest: { $ref: "#/components/schemas/Version" }
+              curation: { $ref: "#/components/schemas/CurationStatus" }
+              cosignStatus: { type: string }
+              score: { type: integer, minimum: 0, maximum: 3 }
+        facets:
+          type: object
+          description: Type, curation, and label counts over the matched set.
+          additionalProperties: true
+        nextCursor: { type: string }
+    ArtifactDetail:
+      type: object
+      description: Conditional members appear when a latest version exists, the backend is up, and the caller is admin.
+      required: [id, type, name, workspaceId, deprecated, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        type: { $ref: "#/components/schemas/ArtifactType" }
+        name: { $ref: "#/components/schemas/ArtifactName" }
+        workspaceId: { type: string, format: uuid }
+        description: { type: string }
+        deprecated: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        latestVersion: { $ref: "#/components/schemas/Version" }
+        versions:
+          type: array
+          maxItems: 5
+          items: { $ref: "#/components/schemas/Version" }
+        descriptor: { description: The config blob verbatim; omitted in degraded mode. }
+        readme: { type: string }
+        referrals:
+          type: array
+          items:
+            type: object
+            required: [kind, name]
+            properties:
+              kind: { type: string }
+              name: { type: string }
+              version: { type: string }
+              digest: { type: string }
+              resolvedDigest: { type: string }
+        verification: { $ref: "#/components/schemas/Verification" }
+        curation: { $ref: "#/components/schemas/CurationSummary" }
+        shareGrants:
+          type: array
+          description: Admin callers only.
+          items: { $ref: "#/components/schemas/ShareGrant" }
+    Verification:
+      type: object
+      required: [cosign, sbom, provenance, verifiedAt]
+      properties:
+        cosign:
+          type: object
+          required: [status]
+          properties:
+            status: { type: string, description: "One of verified|unsigned|untrusted|error." }
+            details: {}
+        sbom:
+          type: object
+          properties:
+            digest: { type: string }
+            mediaType: { type: string }
+        provenance:
+          type: object
+          properties:
+            digest: { type: string }
+            status: { type: string, enum: [present, absent, invalid] }
+        scan: { description: Scan summary JSON (scanned_at freshness feeds §5.3 preconditions). }
+        verifiedAt: { type: string, format: date-time }
+    CurationStatus:
+      type: string
+      enum: [community, reviewed, verified, featured, deprecated]
+    CurationSummary:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/CurationStatus" }
+        reviewer: { type: string }
+        notes: { type: string }
+        updatedAt: { type: string, format: date-time }
+    CurationState:
+      type: object
+      required: [status, history]
+      properties:
+        status: { $ref: "#/components/schemas/CurationStatus" }
+        reviewer: { type: string }
+        notes: { type: string }
+        updatedAt: { type: string, format: date-time }
+        history:
+          type: array
+          items:
+            type: object
+            required: [to, actor, at]
+            properties:
+              from: { $ref: "#/components/schemas/CurationStatus" }
+              to: { $ref: "#/components/schemas/CurationStatus" }
+              actor: { type: string }
+              reason: { type: string }
+              at: { type: string, format: date-time }
+    CurationTransitionRequest:
+      type: object
+      required: [to]
+      properties:
+        to: { $ref: "#/components/schemas/CurationStatus" }
+        reason: { type: string }
+    CurationTransitionResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: "#/components/schemas/CurationStatus" }
+        reviewer: { type: string }
+    ShareGrant:
+      type: object
+      required: [id, grantedTo, scope, grantedBy, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        grantedTo: { type: string, format: uuid }
+        scope: { type: string, enum: [read, deploy] }
+        grantedBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        revokedAt: { type: string, format: date-time }
+    GrantList:
+      type: object
+      required: [grants]
+      properties:
+        grants:
+          type: array
+          items: { $ref: "#/components/schemas/ShareGrant" }
+    ShareGrantRequest:
+      type: object
+      required: [grantedTo, scope]
+      properties:
+        grantedTo: { type: string, format: uuid }
+        scope: { type: string, enum: [read, deploy] }
+        expiresAt: { type: string, format: date-time }
+    ShareGrantCreated:
+      type: object
+      required: [id, scope]
+      properties:
+        id: { type: string, format: uuid }
+        scope: { type: string, enum: [read, deploy] }
+    SessionState:
+      type: string
+      enum: [validating, validated, committed, failed]
+    Session:
+      type: object
+      required: [id, workspaceId, artifactKey, version, state, specDigest, requestedBy, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        workspaceId: { type: string, format: uuid }
+        artifactKey: { type: string, description: "<type>/<name>" }
+        version: { $ref: "#/components/schemas/Semver" }
+        state: { $ref: "#/components/schemas/SessionState" }
+        specDigest: { $ref: "#/components/schemas/Digest" }
+        manifestDigest: { $ref: "#/components/schemas/Digest" }
+        requestedBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        committedAt: { type: string, format: date-time }
+    SessionEnvelope:
+      type: object
+      required: [session]
+      properties:
+        session: { $ref: "#/components/schemas/Session" }
+    SessionCreateRequest:
+      type: object
+      required: [type, name, version, descriptor]
+      properties:
+        type: { $ref: "#/components/schemas/ArtifactType" }
+        name: { $ref: "#/components/schemas/ArtifactName" }
+        version: { $ref: "#/components/schemas/Semver" }
+        descriptor:
+          description: C3 descriptor envelope (see api/schemas/<type>.v1.json); name/version must match the request.
+        channels:
+          type: array
+          description: Channel names (channel-<name> tags pushed at commit).
+          items: { type: string }
+    PushPlan:
+      type: object
+      required: [repo, versionTag, maxArtifactBytes, maxLayerBytes, maxLayers]
+      properties:
+        repo: { type: string, description: "<backend-ns>/weftplane/<type>/<name> (C3 §3.3)" }
+        versionTag: { type: string, pattern: "^v" }
+        channels: { type: array, items: { type: string } }
+        maxArtifactBytes: { type: integer }
+        maxLayerBytes: { type: integer }
+        maxLayers: { type: integer }
+    SessionCreateResponse:
+      type: object
+      required: [session, report, pushPlan]
+      properties:
+        session: { $ref: "#/components/schemas/Session" }
+        report: { $ref: "#/components/schemas/PublishReport" }
+        pushPlan: { $ref: "#/components/schemas/PushPlan" }
+    ManifestAttachRequest:
+      type: object
+      required: [manifestDigest]
+      properties:
+        manifestDigest: { $ref: "#/components/schemas/Digest" }
+    CommitRequest:
+      type: object
+      properties:
+        policyPending:
+          type: boolean
+          description: Core service callers only; marks the version policy_state=pending (S-reg-1.1).
+    CommitResponse:
+      type: object
+      required: [version]
+      properties:
+        version: { $ref: "#/components/schemas/Version" }
+    PublishReport:
+      type: object
+      required: [referrals, labels, channels]
+      properties:
+        referrals: { $ref: "#/components/schemas/ReferralReport" }
+        labels: { type: array, items: { type: string } }
+        channels: { type: array, items: { type: string } }
+    ReferralReport:
+      type: object
+      description: See api/schemas/referral-report.v1.json.
+      required: [schema, status, checked_at, workspace, references, failures]
+      properties:
+        schema: { const: weftplane.referral-report.v1 }
+        status: { enum: [passed, failed] }
+        checked_at: { type: string, format: date-time }
+        workspace: { type: string }
+        references:
+          type: array
+          items:
+            type: object
+            required: [index, kind, name, status]
+            properties:
+              index: { type: integer }
+              kind: { enum: [tool, mcp, skill, prompt, subAgent] }
+              name: { type: string }
+              requested: { type: object, additionalProperties: { type: string } }
+              status: { enum: [resolved, missing, missing-version, digest-mismatch, tombstoned, external] }
+              resolvedVersion: { type: string }
+              resolvedDigest: { type: string }
+              detail: { type: string }
+        failures: { type: integer, minimum: 0 }
+    ResolveResponse:
+      type: object
+      required: [artifactId, versionId, version, digest, repo, manifestMediaType, policyState]
+      properties:
+        artifactId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        version: { $ref: "#/components/schemas/Semver" }
+        digest: { $ref: "#/components/schemas/Digest" }
+        repo: { type: string, description: "<backend-external-host>/<backend-ns>/weftplane/<type>/<name>; host-ful for operator/CLI consumers" }
+        manifestMediaType: { type: string }
+        policyState: { $ref: "#/components/schemas/PolicyState" }
+        resolvedTag: { type: string, description: channel-<name> when resolved via channel }
+        resolvedAt: { type: string, format: date-time, description: when the channel tag was bound to this version; present only on channel resolution (§6.4) }
+        referrals:
+          type: array
+          description: the resolved version's own referral set (§5.8.6); empty when it recorded none — never the latest version's
+          items:
+            type: object
+            required: [kind, name]
+            properties:
+              kind: { type: string, enum: [tool, mcp, skill, prompt, subAgent] }
+              name: { type: string }
+              version: { type: string }
+              digest: { type: string }
+              resolvedDigest: { type: string }
+    PullCredentialsRequest:
+      type: object
+      required: [type, name]
+      properties:
+        type: { $ref: "#/components/schemas/ArtifactType" }
+        name: { $ref: "#/components/schemas/ArtifactName" }
+        version: { $ref: "#/components/schemas/Semver" }
+        digest: { $ref: "#/components/schemas/Digest" }
+        channel: { type: string }
+    PullCredentialsResponse:
+      type: object
+      required: [repo, digest, mode, expiresAt]
+      properties:
+        repo: { type: string, description: "<backend-external-host>/<backend-ns>/weftplane/<type>/<name>; host-ful for operator/CLI consumers" }
+        digest: { $ref: "#/components/schemas/Digest" }
+        mode: { type: string, const: platform-managed }
+        expiresAt: { type: string, format: date-time }
+    Quotas:
+      type: object
+      required: [publishesPerHour, maxArtifactBytes, maxLayerBytes, maxLayers, maxOpenSessions, usage]
+      properties:
+        publishesPerHour: { type: integer }
+        maxArtifactBytes: { type: integer }
+        maxLayerBytes: { type: integer }
+        maxLayers: { type: integer }
+        maxOpenSessions: { type: integer }
+        usage:
+          type: object
+          required: [publishesThisHour, openSessions, windowStart]
+          properties:
+            publishesThisHour: { type: integer }
+            openSessions: { type: integer }
+            windowStart: { type: string, format: date-time }
+    TombstoneRequest:
+      type: object
+      required: [artifactId, reason]
+      properties:
+        artifactId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        reason: { type: string, enum: [security, license, author-request, admin, retention] }
+        detail: { type: string }
+    Tombstone:
+      type: object
+      required: [artifactId, reason, tombstonedBy, at]
+      properties:
+        artifactId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        reason: { type: string }
+        detail: { type: string }
+        tombstonedBy: { type: string }
+        at: { type: string, format: date-time }
+    PolicyStateRequest:
+      type: object
+      required: [versionId, state]
+      properties:
+        versionId: { type: string, format: uuid }
+        state: { $ref: "#/components/schemas/PolicyState" }
+    PolicyStateResponse:
+      type: object
+      required: [versionId, policyState]
+      properties:
+        versionId: { type: string, format: uuid }
+        policyState: { $ref: "#/components/schemas/PolicyState" }
