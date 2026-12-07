@@ -1,12 +1,6 @@
 # Weftplane — Registry Design
 
-| Field | Value |
-|---|---|
-| Document | `design-registry.md` |
-| Status | Current — v1.0.0 |
-| Component | Registry (`weftplane-registry`) |
-| Umbrella | Weftplane platform design (v1.0) |
-| Contracts owned | C2 (Registry REST API), C3 (OCI artifact spec) |
+> Design record for weftplane-registry. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-core.md](https://github.com/weftplane/weftplane-core/blob/main/docs/design-core.md), [design-operator.md](https://github.com/weftplane/weftplane-operator/blob/main/docs/design-operator.md), [design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md), [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md), [design-gateway.md](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md), [design-lens.md](https://github.com/weftplane/weftplane-lens/blob/main/docs/design.md), [design-cli.md](https://github.com/weftplane/weftplane-cli/blob/main/docs/design-cli.md).
 
 ---
 
@@ -157,7 +151,7 @@ Digest pinning: a referral may be written `(name, version)`, `(name, digest)`, o
 
 ### 3.7 Position in the platform and degraded mode
 
-- The Registry is a **spoke** (platform design §6.3): only Core calls it over C2 during publish orchestration; Console reaches read paths via Core (C1); `wftctl` reaches C2 read paths for `inspect`/`pull` via Core's edge, which forwards the resolved context per the forwarded-context auth model (§5.2). **Documented exception (platform design §6.3):** read-only C2 metadata reads by Gate — resolve, verification status, pull-credentials, and the per-digest publish-state view (`policy_state`, §4.2; consumed by Gate admission per design-gate.md §5.7) — are part of C2's service surface; spokes still never call each other for orchestration or mutations.
+- The Registry is a **spoke** (platform design §6.3): only Core calls it over C2 during publish orchestration; Console reaches read paths via Core (C1); `wftctl` reaches C2 read paths for `inspect`/`pull` via Core's edge, which forwards the resolved context per the forwarded-context auth model (§5.2). **Documented exception (platform design §6.3):** read-only C2 metadata reads by Gate — resolve, verification status, pull-credentials, and the per-digest publish-state view (`policy_state`, §4.2; consumed by Gate admission per [design-gate.md §5.7](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md)) — are part of C2's service surface; spokes still never call each other for orchestration or mutations.
 - **Degraded mode:** if the OCI backend is unreachable, the Registry serves catalog/search/verification from Postgres read-only (`X-Weftplane-Degraded: catalog-only` response header; pushes rejected with a 503 problem+json). `wftctl search`, Console browsing, and Gate metadata lookups stay alive during a backend outage; blob pulls fail until the backend recovers.
 
 ## 4. Data model
@@ -719,7 +713,7 @@ Test data is generated, never real-world artifacts; the conformance matrix runs 
 |---|---|
 | 1 | Should the Registry offer an optional *platform signing service* (signing on behalf of workspaces with per-workspace keys) in a future release? Publishers currently bring their own cosign setup. |
 | 2 | ECR adapter: tag immutability requires per-repo configuration via API — confirm the IAM policy surface, and whether `distribution` ≥ 3.0 tag immutability is generally available at implementation time. |
-| 3 | Publish orchestration (§6.1 step 7) assumes Core can evaluate signature-requirement and scan-threshold policies; that policy surface is defined by the Gate component design (design-gate.md) and must remain aligned with it. |
+| 3 | Publish orchestration (§6.1 step 7) assumes Core can evaluate signature-requirement and scan-threshold policies; that policy surface is defined by the Gate component design ([design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md)) and must remain aligned with it. |
 | 4 | Search ranking blend weight (`ts_rank` vs `similarity`) — tune after load testing with realistic artifact names. |
 | 5 | Do prompts/skills need SBOM/provenance (agent/mcp require them per §4.3)? Assumed not required in v1.0. |
 

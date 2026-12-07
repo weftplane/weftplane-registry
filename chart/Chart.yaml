@@ -2,7 +2,7 @@ apiVersion: v2
 name: weftplane-registry
 description: Weftplane Registry — OCI artifact registry for AI artifacts
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+version: 1.0.1
+appVersion: "1.0.1"
 home: https://github.com/weftplane/weftplane-registry
 license: Apache-2.0

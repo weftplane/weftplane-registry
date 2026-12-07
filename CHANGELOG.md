@@ -1,6 +1,16 @@
-# weftplane-registry — v1.0.0
+# weftplane-registry — Changelog
 
 The artifact catalog: C2 REST API, OCI storage, and cosign verification.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the component's
+image and chart from current source. No functional changes in this cut.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-registry --version
+1.0.1` (image tag `v1.0.1`).
+
+## v1.0.0
 
 ## Added
 

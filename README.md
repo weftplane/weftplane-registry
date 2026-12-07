@@ -9,7 +9,7 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 ## Status
 
-Current release: **v1.0.0** (2026-11-27). The registry provides the C2
+Current release: **v1.0.1** (2026-12-05). The registry provides the C2
 REST surface (publish sessions, search, resolve, curation, sharing,
 tombstones, policy state), the C3 artifact spec (descriptors, manifests,
 tags, referral reports), cosign verification recording, a Postgres
