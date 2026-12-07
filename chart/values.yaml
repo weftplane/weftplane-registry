@@ -1,3 +1,7 @@
+# Stable resource names: svc/deploy render as weftplane-registry regardless
+# of release name (cross-chart service references assume it).
+fullnameOverride: weftplane-registry
+
 replicaCount: 1
 
 image:
