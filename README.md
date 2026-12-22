@@ -11,11 +11,11 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 Current release: **v1.0.2** (2026-12-07; chart-only change: default
 `fullnameOverride: weftplane-registry` for stable resource names). The
-published OCI chart is **1.0.2** and the platform umbrella chart (v1.2.3) pins
-the registry component at **1.0.2**. The checked-in chart still declares
-**1.0.1** in `chart/Chart.yaml` (`appVersion: "1.0.1"`), so a checkout install
-renders image `v1.0.1`; [CHANGELOG.md](CHANGELOG.md) covers releases through
-v1.0.1.
+checked-in chart declares **1.0.2** in `chart/Chart.yaml`
+(`appVersion: "1.0.2"`), matching the published OCI chart **1.0.2**; a
+checkout install renders image `v1.0.2`. The platform umbrella chart (v1.2.3)
+pins the registry component at **1.0.2**, and
+[CHANGELOG.md](CHANGELOG.md) covers releases through v1.0.2.
 The registry provides the C2 REST
 surface (publish sessions, catalog/version/verification reads, search, resolve,
 pull credentials, curation, sharing, quotas, tombstones, policy state), the C3

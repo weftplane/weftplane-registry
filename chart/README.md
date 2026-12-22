@@ -19,8 +19,8 @@ helm install weftplane-registry ./chart
 
 A checkout install renders the image tag from the chart's `appVersion`
 at the checked-out commit, so it does not pin a released version; the
-checked-in `Chart.yaml` currently declares chart `1.0.1` / `appVersion:
-"1.0.1"` (image `v1.0.1`). Prefer the OCI path above for the current
+checked-in `Chart.yaml` currently declares chart `1.0.2` / `appVersion:
+"1.0.2"` (image `v1.0.2`), matching the OCI path above for the current
 `1.0.2` release (image `v1.0.2`).
 
 ## Values
