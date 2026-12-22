@@ -5,7 +5,7 @@ Helm chart for the Weftplane Registry
 
 ## Install
 
-From the OCI registry (pinned release):
+From the OCI registry (pinned release, chart 1.0.1):
 
 ```sh
 helm install weftplane-registry oci://ghcr.io/weftplane/weftplane-registry --version 1.0.1
@@ -25,12 +25,13 @@ the OCI path above for release installs.
 
 | Key | Default | Description |
 |---|---|---|
+| `fullnameOverride` | `weftplane-registry` | Stable resource names: Deployment and Service render as `weftplane-registry` regardless of release name (cross-chart references assume it) |
 | `replicaCount` | `1` | Deployment replicas |
 | `image.repository` | `ghcr.io/weftplane/weftplane-registry` | Container image |
 | `image.tag` | `""` (chart `appVersion`) | Image tag |
 | `containerPort` | `8080` | The container defaults to `:9443` (§9); the T0 dev profile pins `:8080` with TLS off and renders it as `PORT` |
 | `service.port` | `8080` | Service port |
-| `tls.secretRef` | `""` | Secret with `tls-cert` / `tls-key` keys; when set the listener serves HTTPS on `containerPort` |
+| `tls.secretRef` | `""` | Secret with `tls-cert` / `tls-key` keys; when set the listener serves HTTPS on `containerPort` and probes switch to HTTPS |
 | `resources` | minimal requests/limits | Pod resources |
 | `probes.livenessPath` | `/healthz` | Liveness probe path |
 | `probes.readinessPath` | `/readyz` | Readiness probe path |
@@ -41,9 +42,12 @@ the OCI path above for release installs.
 | `postgres.dsn` | `""` | Postgres DSN; empty keeps the in-memory catalog. Prefer `postgres.existingSecret` |
 | `postgres.existingSecret` | `""` | Secret providing the DSN (key `postgres.existingSecretKey`, default `dsn`) |
 
-Without a `postgres.dsn` the registry serves the in-memory catalog; the
-`registry` schema (`migrations/001_registry_schema.sql`) must be applied to
+Without `postgres.dsn` or `postgres.existingSecret` the registry serves the
+in-memory catalog. To use Postgres, apply both migrations
+(`migrations/001_registry_schema.sql` and `migrations/002_idempotency.sql`) to
 the database before pointing the chart at it. Development values are not
-production-safe; use the Secret references above in production. Production
-topology (per-workspace backends, ECR/Harbor adapters, verification hooks
-per docs/design-registry.md §9) lands in future releases.
+production-safe; use the Secret references above in production. This chart
+wires one OCI backend (`memory` or `distribution`) and one catalog store;
+additional backend adapters and verification-root configuration are not
+exposed as chart values in this version (see
+[`../docs/design-registry.md`](../docs/design-registry.md)).
