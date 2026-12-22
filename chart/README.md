@@ -5,10 +5,10 @@ Helm chart for the Weftplane Registry
 
 ## Install
 
-From the OCI registry (pinned release, chart 1.0.1):
+From the OCI registry (pinned release, chart 1.0.2):
 
 ```sh
-helm install weftplane-registry oci://ghcr.io/weftplane/weftplane-registry --version 1.0.1
+helm install weftplane-registry oci://ghcr.io/weftplane/weftplane-registry --version 1.0.2
 ```
 
 Or from a checkout of this repository:
@@ -18,8 +18,10 @@ helm install weftplane-registry ./chart
 ```
 
 A checkout install renders the image tag from the chart's `appVersion`
-at the checked-out commit, so it does not pin a released version; prefer
-the OCI path above for release installs.
+at the checked-out commit, so it does not pin a released version; the
+checked-in `Chart.yaml` currently declares chart `1.0.1` / `appVersion:
+"1.0.1"` (image `v1.0.1`). Prefer the OCI path above for the current
+`1.0.2` release (image `v1.0.2`).
 
 ## Values
 
