@@ -2,6 +2,14 @@
 
 The artifact catalog: C2 REST API, OCI storage, and cosign verification.
 
+## v1.0.2 (2026-12-07)
+
+Chart-only release: default `fullnameOverride: weftplane-registry` for
+stable resource names. No code changes.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-registry --version
+1.0.2` (image tag `v1.0.2`).
+
 ## v1.0.1 (2026-12-05)
 
 Re-cut from the consolidated post-GA main; republishes the component's
