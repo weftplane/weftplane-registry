@@ -68,5 +68,6 @@ jobs:
           set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
           helm lint chart
+          helm template weftplane-registry chart >/dev/null
           helm package chart --version "$ver" --app-version "$ver"
           helm push "weftplane-registry-${ver}.tgz" "oci://ghcr.io/weftplane"

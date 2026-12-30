@@ -6,12 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/weftplane/weftplane-registry/internal/oci"
 	"github.com/weftplane/weftplane-registry/internal/spec"
 	"github.com/weftplane/weftplane-registry/internal/store"
+)
+
+var (
+	uuidRe          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	workspaceSlugRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$`)
 )
 
 var allRoles = []string{
@@ -56,7 +64,7 @@ func (s *Server) storeErr(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, store.ErrIllegalState):
 		writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed, err.Error(), nil)
 	case errors.Is(err, store.ErrNoWorkspace):
-		writeProblem(w, http.StatusInternalServerError, PInternal, "workspace backend mapping missing", nil)
+		writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed, "no backend mapping for workspace", nil)
 	default:
 		var dm *oci.DigestMismatchError
 		if errors.As(err, &dm) {
@@ -106,6 +114,33 @@ func (s *Server) repoFor(ctx context.Context, a *store.Artifact) (string, error)
 	return spec.RepoPath(ws.BackendNS, a.Type, a.Name), nil
 }
 
+// ensureExternalHost initializes backends whose external host is discovered
+// during authentication (ECR returns proxyEndpoint with the token refresh).
+func (s *Server) ensureExternalHost(ctx context.Context) error {
+	if s.BackendExternalHost != "" {
+		return nil
+	}
+	if h, ok := s.Backend.(oci.ExternalHoster); ok && h.ExternalHost() != "" {
+		return nil
+	}
+	ens, ok := s.Backend.(oci.HostEnsurer)
+	if !ok {
+		return nil
+	}
+	if err := ens.EnsureExternalHost(ctx); err != nil {
+		return err
+	}
+	if h, ok := s.Backend.(oci.ExternalHoster); ok && h.ExternalHost() == "" {
+		return errors.New("backend external host unavailable")
+	}
+	return nil
+}
+
+func (s *Server) backendUnavailable(w http.ResponseWriter, err error) {
+	s.Log.Error("oci backend unavailable", "err", err)
+	writeProblem(w, http.StatusServiceUnavailable, PBackendDown, "oci backend unavailable", nil)
+}
+
 // externalRepo prefixes the backend's external host for consumer-facing
 // repo references (S2 H-1): the operator and CLI require host-ful refs.
 // Adapter push/pull paths and /v2 stay host-less; only response shaping
@@ -137,7 +172,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Limit:       limitParam(r, 20, 100),
 		Cursor:      r.URL.Query().Get("cursor"),
 	}
+	start := time.Now()
 	res, err := s.Store.Search(r.Context(), v, q)
+	outcome := "ok"
+	if err != nil {
+		outcome = "error"
+	}
+	s.metrics.observeSearch(time.Since(start), outcome)
 	if s.storeErr(w, err) {
 		return
 	}
@@ -294,6 +335,37 @@ func versionEntries(entries []store.VersionEntry) []versionDTO {
 	return out
 }
 
+func (s *Server) handleVersionDetail(w http.ResponseWriter, r *http.Request) {
+	v, ok := s.requireRole(w, r, allRoles...)
+	if !ok {
+		return
+	}
+	artifactID := r.PathValue("artifactId")
+	ver, err := s.Store.GetVersion(r.Context(), v, artifactID, r.PathValue("version"))
+	if s.storeErr(w, err) {
+		return
+	}
+	// Tombstoned versions are hidden from the catalog list; detail matches.
+	if _, err := s.Store.GetTombstone(r.Context(), artifactID, ver.ID); err == nil {
+		writeProblem(w, http.StatusNotFound, PNotFound, "not found", nil)
+		return
+	} else if !errors.Is(err, store.ErrNotFound) {
+		s.storeErr(w, err)
+		return
+	}
+	tags, err := s.Store.GetTags(r.Context(), v, ver.ID)
+	if s.storeErr(w, err) {
+		return
+	}
+	dto := versionOf(ver)
+	for _, t := range tags {
+		if t.Kind == "channel" {
+			dto.Channels = append(dto.Channels, strings.TrimPrefix(t.Tag, "channel-"))
+		}
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 func (s *Server) handleVerification(w http.ResponseWriter, r *http.Request) {
 	v, ok := s.requireRole(w, r, allRoles...)
 	if !ok {
@@ -409,6 +481,20 @@ func (s *Server) handleCurationPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	artID := r.PathValue("artifactId")
+	if err := s.preflightCuration(r.Context(), v, artID, req.To); err != nil {
+		s.audit(v, "curation.transition", artID, "denied", map[string]any{"to": req.To}, requestIDOf(r))
+		s.storeErr(w, err)
+		return
+	}
+	if (req.To == store.CurationVerified && (v.Role == store.RoleApprover || v.Role == store.RoleAdmin)) ||
+		(req.To == store.CurationFeatured && v.Role == store.RoleAdmin) {
+		if err := s.refreshScanForPromotion(r.Context(), v, artID); err != nil {
+			s.Log.Warn("curation scan refresh failed", "artifactId", artID, "to", req.To, "err", err)
+			s.audit(v, "curation.transition", artID, "denied", map[string]any{"to": req.To}, requestIDOf(r))
+			writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed, "validation failed", nil)
+			return
+		}
+	}
 	cur, err := s.Store.TransitionCuration(r.Context(), v, artID, req.To, actorOf(v), req.Reason)
 	if s.storeErr(w, err) {
 		s.audit(v, "curation.transition", artID, "denied", map[string]any{"to": req.To}, requestIDOf(r))
@@ -419,6 +505,38 @@ func (s *Server) handleCurationPost(w http.ResponseWriter, r *http.Request) {
 		"artifactId": artID, "to": cur.Status, "actor": actorOf(v),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"status": cur.Status, "reviewer": cur.Reviewer})
+}
+
+// preflightCuration validates static role, ownership, and state-machine
+// legality before any scanner refresh side effect. Publisher review/deprecate
+// ownership is left to TransitionCuration when the artifact is not visible so
+// foreign-workspace attempts keep the same 403 without scanning.
+func (s *Server) preflightCuration(ctx context.Context, v store.Viewer, artifactID, to string) error {
+	if !store.CurationTargetStatus(to) {
+		return fmt.Errorf("%w: unknown status %q", store.ErrIllegalState, to)
+	}
+	if !store.CurationRoleAllowed(v.Role, to) {
+		return store.ErrForbidden
+	}
+	a, err := s.Store.GetArtifactByID(ctx, v, artifactID)
+	if err != nil {
+		if v.Role == store.RolePublisher && (to == store.CurationReviewed || to == store.CurationDeprecated) {
+			return nil
+		}
+		return err
+	}
+	if (to == store.CurationReviewed || to == store.CurationDeprecated) &&
+		v.Role == store.RolePublisher && v.WorkspaceID != a.WorkspaceID {
+		return store.ErrForbidden
+	}
+	cur, err := s.Store.GetCuration(ctx, v, artifactID)
+	if err != nil {
+		return err
+	}
+	if !store.CurationTransitionAllowed(cur.Status, to) {
+		return fmt.Errorf("%w: %s -> %s", store.ErrIllegalState, cur.Status, to)
+	}
+	return nil
 }
 
 func (s *Server) handleShareList(w http.ResponseWriter, r *http.Request) {
@@ -527,6 +645,16 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	if s.storeErr(w, err) {
 		return
 	}
+	// Degraded catalog-only resolve skips external-host initialization because
+	// discovering a lazy host (ECR) requires the backend; if none was learned
+	// and BackendExternalHost is unset, repo stays host-less rather than 503.
+	// Normal paths require a host and return backend-unavailable.
+	if !s.Degraded() {
+		if err := s.ensureExternalHost(r.Context()); err != nil {
+			s.backendUnavailable(w, err)
+			return
+		}
+	}
 	// §5.8.6: the resolved version's own referral set — a gate verifying
 	// the artifact it is admitting must see this digest's facts, never the
 	// latest version's (S1 F2). Empty means none for this version; there is
@@ -608,9 +736,12 @@ func (s *Server) handlePullCredentials(w http.ResponseWriter, r *http.Request) {
 	if s.storeErr(w, err) {
 		return
 	}
-	// distribution-class backends have no scoped-credential minting; readers
-	// use platform-managed pull secrets (§3.2). ECR/Harbor adapters
-	// return native short-lived tokens here.
+	if err := s.ensureExternalHost(r.Context()); err != nil {
+		s.backendUnavailable(w, err)
+		return
+	}
+	// No backend adapter implements scoped credential minting; readers use
+	// platform-managed pull secrets (§3.2) until native minting lands.
 	expires := s.now().UTC().Add(15 * time.Minute)
 	s.audit(v, "pull.credentials", fmt.Sprintf("%s/%s@%s", t, req.Name, ver.Digest), "allowed", nil, requestIDOf(r))
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -734,4 +865,62 @@ func (s *Server) handlePolicyState(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(v, "policy.state", req.VersionID, "allowed", map[string]any{"state": req.State}, requestIDOf(r))
 	writeJSON(w, http.StatusOK, map[string]any{"versionId": req.VersionID, "policyState": req.State})
+}
+
+func (s *Server) handleWorkspaceUpsert(w http.ResponseWriter, r *http.Request) {
+	v, ok := s.requireRole(w, r, store.RoleAdmin)
+	if !ok {
+		return
+	}
+	if v.Service != "core" {
+		writeProblem(w, http.StatusForbidden, PForbidden, "core service identity required", nil)
+		return
+	}
+	workspaceID := r.PathValue("workspaceId")
+	if !uuidRe.MatchString(workspaceID) {
+		writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed, "workspaceId must be a UUID", nil)
+		return
+	}
+	var req struct {
+		Name        string `json:"name"`
+		DisplayName string `json:"displayName"`
+	}
+	if err := decodeStrict(r, &req, 4<<10); err != nil {
+		writeProblem(w, http.StatusBadRequest, PStrictSchema, err.Error(), nil)
+		return
+	}
+	if !workspaceSlugRe.MatchString(req.Name) {
+		writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed,
+			"name must match ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$", nil)
+		return
+	}
+	if utf8.RuneCountInString(req.DisplayName) > 128 {
+		writeProblem(w, http.StatusUnprocessableEntity, PValidationFailed, "displayName must be at most 128 characters", nil)
+		return
+	}
+	displayName := req.DisplayName
+	if displayName == "" {
+		displayName = req.Name
+	}
+	kind := s.BackendKind
+	if kind == "" {
+		kind = "distribution"
+	}
+	wb := store.WorkspaceBackend{
+		WorkspaceID: workspaceID,
+		DisplayName: displayName,
+		BackendNS:   req.Name,
+		BackendKind: kind,
+	}
+	if err := s.Store.UpsertWorkspace(r.Context(), wb); s.storeErr(w, err) {
+		return
+	}
+	s.audit(v, "workspace.upsert", workspaceID, "allowed",
+		map[string]any{"backendNs": wb.BackendNS, "backendKind": wb.BackendKind}, requestIDOf(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspaceId": wb.WorkspaceID,
+		"displayName": wb.DisplayName,
+		"backendNs":   wb.BackendNS,
+		"backendKind": wb.BackendKind,
+	})
 }

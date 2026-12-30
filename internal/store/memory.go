@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -41,6 +42,7 @@ type MemoryStore struct {
 	curations     map[string]*Curation
 	curationHist  map[string][]CurationHistoryEntry
 	verifications map[string]*Verification
+	scanHistory   map[string][]ScanHistoryEntry
 	grants        map[string]*ShareGrant
 	tombstones    map[string]*Tombstone
 	sessions      map[string]*PublishSession
@@ -49,6 +51,10 @@ type MemoryStore struct {
 	usage         map[string]map[time.Time]int
 	audit         []AuditEntry
 	idempotency   map[string]idempotencyRecord
+
+	maxScanAge    time.Duration
+	defaultQuotas Quotas
+	now           func() time.Time
 }
 
 // NewMemoryStore returns an empty store.
@@ -66,13 +72,70 @@ func NewMemoryStore() *MemoryStore {
 		curations:     map[string]*Curation{},
 		curationHist:  map[string][]CurationHistoryEntry{},
 		verifications: map[string]*Verification{},
+		scanHistory:   map[string][]ScanHistoryEntry{},
 		grants:        map[string]*ShareGrant{},
 		tombstones:    map[string]*Tombstone{},
 		sessions:      map[string]*PublishSession{},
 		referrals:     map[string][]ReferralRow{},
 		quotas:        map[string]Quotas{},
 		usage:         map[string]map[time.Time]int{},
+		maxScanAge:    DefaultMaxScanAge,
+		defaultQuotas: DefaultQuotas,
+		now:           time.Now,
 	}
+}
+
+// SetDefaultQuotas overrides the fallback workspace quotas.
+func (m *MemoryStore) SetDefaultQuotas(q Quotas) { m.defaultQuotas = q }
+
+// SetMaxScanAge overrides the scan freshness window.
+func (m *MemoryStore) SetMaxScanAge(d time.Duration) {
+	if d > 0 {
+		m.maxScanAge = d
+	}
+}
+
+// SetNow injects a test clock.
+func (m *MemoryStore) SetNow(fn func() time.Time) {
+	if fn != nil {
+		m.now = fn
+	}
+}
+
+func (m *MemoryStore) clock() time.Time {
+	if m.now != nil {
+		return m.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func cloneArtifact(a *Artifact) *Artifact {
+	if a == nil {
+		return nil
+	}
+	copied := *a
+	return &copied
+}
+
+func cloneVersion(v *Version) *Version {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+func cloneSession(s *PublishSession) *PublishSession {
+	if s == nil {
+		return nil
+	}
+	copied := *s
+	copied.ValidationReport = append([]byte(nil), s.ValidationReport...)
+	if s.CommittedAt != nil {
+		at := *s.CommittedAt
+		copied.CommittedAt = &at
+	}
+	return &copied
 }
 
 func tombKey(artifactID, versionID string) string { return artifactID + "|" + versionID }
@@ -105,40 +168,33 @@ func (m *MemoryStore) hasGrant(artifactID, toWorkspace, need string) bool {
 }
 
 // visible is the visibility predicate: own workspace ∪ grants ∪ platform-shared.
-// maxScanAge is the policy max result age (default 7 d).
-const maxScanAge = 7 * 24 * time.Hour
 
-// checkPromotion enforces §5.3 preconditions: policy_state must be clear,
-// cosign verified for the verified badge, and an existing scan result
-// younger than the policy max age. A missing scan is allowed — the Trivy
-// scan trigger supplies the result.
+// checkPromotion enforces §5.3 preconditions for verified/featured:
+// policy_state must be clear, cosign must be verified, and a scan result
+// younger than the policy max age is mandatory.
 func (m *MemoryStore) checkPromotion(a *Artifact, toStatus string) error {
-	if a.LatestVersionID != "" {
-		// §5.2 #9: pending gates only verified/featured promotion.
-		if toStatus == CurationVerified || toStatus == CurationFeatured {
-			if v, ok := m.versions[a.LatestVersionID]; ok && v.PolicyState == PolicyPending {
-				return ErrPolicyPending
-			}
-		}
-		if toStatus == CurationVerified {
-			ver, ok := m.verifications[a.LatestVersionID]
-			if !ok {
-				return fmt.Errorf("%w: cosign status must be verified, have none", ErrPrecondition)
-			}
-			if ver.CosignStatus != CosignVerified {
-				return fmt.Errorf("%w: cosign status must be verified, have %q", ErrPrecondition, ver.CosignStatus)
-			}
-			var scan struct {
-				ScannedAt time.Time `json:"scanned_at"`
-			}
-			if len(ver.ScanSummary) > 0 && json.Unmarshal(ver.ScanSummary, &scan) == nil && !scan.ScannedAt.IsZero() {
-				if time.Since(scan.ScannedAt) > maxScanAge {
-					return fmt.Errorf("%w: scan result older than policy max age", ErrPrecondition)
-				}
-			}
-		}
+	if toStatus != CurationVerified && toStatus != CurationFeatured {
+		return nil
 	}
-	return nil
+	if a.LatestVersionID == "" {
+		return fmt.Errorf("%w: artifact has no version", ErrPrecondition)
+	}
+	v, ok := m.versions[a.LatestVersionID]
+	if !ok {
+		return fmt.Errorf("%w: latest version not found", ErrPrecondition)
+	}
+	// §5.2 #9: pending gates only verified/featured promotion.
+	if v.PolicyState == PolicyPending {
+		return ErrPolicyPending
+	}
+	ver, ok := m.verifications[a.LatestVersionID]
+	if !ok {
+		return fmt.Errorf("%w: cosign status must be verified, have none", ErrPrecondition)
+	}
+	if ver.CosignStatus != CosignVerified {
+		return fmt.Errorf("%w: cosign status must be verified, have %q", ErrPrecondition, ver.CosignStatus)
+	}
+	return CheckScanFresh(ver.ScanSummary, m.clock(), m.maxScanAge)
 }
 
 func (m *MemoryStore) visible(v Viewer, a *Artifact, scope string) bool {
@@ -172,14 +228,14 @@ func (m *MemoryStore) GetWorkspace(_ context.Context, workspaceID string) (*Work
 	if !ok {
 		return nil, ErrNoWorkspace
 	}
-	return w, nil
+	copied := *w
+	return &copied, nil
 }
 
 func (m *MemoryStore) CreateSession(_ context.Context, s *PublishSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	copied := *s
-	m.sessions[s.ID] = &copied
+	m.sessions[s.ID] = cloneSession(s)
 	return nil
 }
 
@@ -190,7 +246,7 @@ func (m *MemoryStore) GetSession(_ context.Context, id string) (*PublishSession,
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return s, nil
+	return cloneSession(s), nil
 }
 
 func (m *MemoryStore) UpdateSession(_ context.Context, s *PublishSession) error {
@@ -199,8 +255,7 @@ func (m *MemoryStore) UpdateSession(_ context.Context, s *PublishSession) error 
 	if _, ok := m.sessions[s.ID]; !ok {
 		return ErrNotFound
 	}
-	copied := *s
-	m.sessions[s.ID] = &copied
+	m.sessions[s.ID] = cloneSession(s)
 	return nil
 }
 
@@ -210,7 +265,7 @@ func (m *MemoryStore) GetQuotas(_ context.Context, workspaceID string) (Quotas, 
 	if q, ok := m.quotas[workspaceID]; ok {
 		return q, nil
 	}
-	return Quotas{PublishesPerHour: 60, MaxArtifactBytes: 268435456, MaxLayerBytes: 33554432, MaxLayers: 8, MaxOpenSessions: 5}, nil
+	return m.defaultQuotas, nil
 }
 
 func (m *MemoryStore) CountOpenSessions(_ context.Context, workspaceID string) (int, error) {
@@ -245,14 +300,13 @@ func (m *MemoryStore) BumpPublishUsage(_ context.Context, workspaceID string, wi
 func (m *MemoryStore) CommitVersion(_ context.Context, in *CommitInput) (*Version, *CommitConflict, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	a := in.Artifact
+	a := cloneArtifact(in.Artifact)
 	existing, ok := m.artifactByKey[ArtifactRef{a.WorkspaceID, a.Type, a.Name}]
 	if ok {
 		a = m.artifacts[existing]
 		a.Description = in.Artifact.Description
 		a.UpdatedAt = time.Now().UTC()
 	} else {
-		a = in.Artifact
 		a.ID = NewUUID()
 		now := time.Now().UTC()
 		a.CreatedAt, a.UpdatedAt = now, now
@@ -264,11 +318,11 @@ func (m *MemoryStore) CommitVersion(_ context.Context, in *CommitInput) (*Versio
 	if priorID, ok := m.versionByKey[a.ID+"|"+in.Version.Version]; ok {
 		return nil, &CommitConflict{ExistingDigest: m.versions[priorID].Digest}, nil
 	}
-	ver := in.Version
+	ver := *in.Version
 	ver.ID = NewUUID()
 	ver.ArtifactID = a.ID
 	ver.PublishedAt = time.Now().UTC()
-	m.versions[ver.ID] = ver
+	m.versions[ver.ID] = &ver
 	m.versionByKey[a.ID+"|"+ver.Version] = ver.ID
 
 	for _, t := range in.Tags {
@@ -295,10 +349,10 @@ func (m *MemoryStore) CommitVersion(_ context.Context, in *CommitInput) (*Versio
 	if in.Verification != nil {
 		v := *in.Verification
 		v.VersionID = ver.ID
-		m.verifications[ver.ID] = &v
+		m.upsertVerificationLocked(&v)
 	}
 	a.LatestVersionID = ver.ID
-	return ver, nil, nil
+	return cloneVersion(&ver), nil, nil
 }
 
 func (m *MemoryStore) GetVersionByID(_ context.Context, viewer Viewer, versionID string) (*Version, *Artifact, error) {
@@ -312,7 +366,7 @@ func (m *MemoryStore) GetVersionByID(_ context.Context, viewer Viewer, versionID
 	if !m.visible(viewer, a, ScopeRead) {
 		return nil, nil, ErrNotFound
 	}
-	return v, a, nil
+	return cloneVersion(v), cloneArtifact(a), nil
 }
 
 func (m *MemoryStore) GetArtifactByID(_ context.Context, viewer Viewer, id string) (*Artifact, error) {
@@ -322,7 +376,7 @@ func (m *MemoryStore) GetArtifactByID(_ context.Context, viewer Viewer, id strin
 	if !ok || !m.visible(viewer, a, ScopeRead) {
 		return nil, ErrNotFound
 	}
-	return a, nil
+	return cloneArtifact(a), nil
 }
 
 func (m *MemoryStore) GetArtifactByRef(_ context.Context, viewer Viewer, ref ArtifactRef) (*Artifact, error) {
@@ -334,7 +388,7 @@ func (m *MemoryStore) GetArtifactByRef(_ context.Context, viewer Viewer, ref Art
 		// caller's workspace and fall through to the shared check.
 		for _, a := range m.artifacts {
 			if a.Type == ref.Type && a.Name == ref.Name && m.visible(viewer, a, ScopeRead) {
-				return a, nil
+				return cloneArtifact(a), nil
 			}
 		}
 		return nil, ErrNotFound
@@ -343,7 +397,7 @@ func (m *MemoryStore) GetArtifactByRef(_ context.Context, viewer Viewer, ref Art
 	if !m.visible(viewer, a, ScopeRead) {
 		return nil, ErrNotFound
 	}
-	return a, nil
+	return cloneArtifact(a), nil
 }
 
 func (m *MemoryStore) GetVersion(_ context.Context, viewer Viewer, artifactID, version string) (*Version, error) {
@@ -357,7 +411,7 @@ func (m *MemoryStore) GetVersion(_ context.Context, viewer Viewer, artifactID, v
 	if !ok {
 		return nil, ErrNotFound
 	}
-	return m.versions[id], nil
+	return cloneVersion(m.versions[id]), nil
 }
 
 // ListVersions returns a tombstone-free, publish-date-descending page of a
@@ -455,7 +509,10 @@ func (m *MemoryStore) GetVerification(_ context.Context, viewer Viewer, versionI
 		return nil, ErrNotFound
 	}
 	if ver, ok := m.verifications[versionID]; ok {
-		return ver, nil
+		copied := *ver
+		copied.CosignDetails = append([]byte(nil), ver.CosignDetails...)
+		copied.ScanSummary = append([]byte(nil), ver.ScanSummary...)
+		return &copied, nil
 	}
 	return &Verification{VersionID: versionID, CosignStatus: CosignUnsigned, ProvenanceStatus: ProvenanceAbsent, VerifiedAt: v.PublishedAt}, nil
 }
@@ -466,9 +523,43 @@ func (m *MemoryStore) UpsertVerification(_ context.Context, v *Verification) err
 	if _, ok := m.versions[v.VersionID]; !ok {
 		return ErrNotFound
 	}
-	copied := *v
-	m.verifications[v.VersionID] = &copied
+	m.upsertVerificationLocked(v)
 	return nil
+}
+
+// upsertVerificationLocked stores verification metadata and appends a
+// scan_history row whenever a new scan summary arrives (idempotent on
+// byte-identical replays).
+func (m *MemoryStore) upsertVerificationLocked(v *Verification) {
+	copied := *v
+	copied.CosignDetails = append([]byte(nil), v.CosignDetails...)
+	copied.ScanSummary = append([]byte(nil), v.ScanSummary...)
+	prev := m.verifications[copied.VersionID]
+	m.verifications[copied.VersionID] = &copied
+	if len(copied.ScanSummary) == 0 || (prev != nil && bytes.Equal(prev.ScanSummary, copied.ScanSummary)) {
+		return
+	}
+	at, err := scanSummaryTime(copied.ScanSummary, m.clock())
+	if err != nil {
+		at = m.clock()
+	}
+	m.scanHistory[copied.VersionID] = append(m.scanHistory[copied.VersionID], ScanHistoryEntry{
+		ID: int64(len(m.scanHistory[copied.VersionID]) + 1), VersionID: copied.VersionID,
+		ScanSummary: append([]byte(nil), copied.ScanSummary...), ScannedAt: at,
+	})
+}
+
+// ScanHistory returns scan_history rows for a version (test helper).
+func (m *MemoryStore) ScanHistory(versionID string) []ScanHistoryEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := m.scanHistory[versionID]
+	out := make([]ScanHistoryEntry, len(rows))
+	for i, row := range rows {
+		out[i] = row
+		out[i].ScanSummary = append([]byte(nil), row.ScanSummary...)
+	}
+	return out
 }
 
 // ResolveReferral implements spec.Resolver scoped to the publishing
@@ -592,7 +683,7 @@ func (m *MemoryStore) Resolve(_ context.Context, viewer Viewer, t spec.Type, nam
 		// predicate; everyone else gets the byte-identical 404.
 		return nil, nil, time.Time{}, &TombstoneError{Reason: tb.Reason, Detail: tb.Detail, TombstonedBy: tb.TombstonedBy}
 	}
-	return ver, art, resolvedAt, nil
+	return cloneVersion(ver), cloneArtifact(art), resolvedAt, nil
 }
 
 // ChannelTagName maps a channel name to its tag (mirrors spec.ChannelTag;
@@ -607,58 +698,37 @@ func (m *MemoryStore) GetCuration(_ context.Context, viewer Viewer, artifactID s
 		return nil, ErrNotFound
 	}
 	if c, ok := m.curations[artifactID]; ok {
-		return c, nil
+		copied := *c
+		return &copied, nil
 	}
 	return &Curation{ArtifactID: artifactID, Status: CurationCommunity, UpdatedAt: time.Now().UTC()}, nil
-}
-
-var allowedTransitions = map[string][]string{
-	CurationCommunity:  {CurationReviewed, CurationDeprecated},
-	CurationReviewed:   {CurationVerified, CurationDeprecated},
-	CurationVerified:   {CurationFeatured, CurationDeprecated},
-	CurationFeatured:   {CurationDeprecated},
-	CurationDeprecated: {CurationVerified},
 }
 
 func (m *MemoryStore) TransitionCuration(_ context.Context, viewer Viewer, artifactID, toStatus, actor, reason string) (*Curation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Static role gate is evaluated before storage lookup: 403 never depends
+	// on artifact existence.
+	if !CurationTargetStatus(toStatus) {
+		return nil, fmt.Errorf("%w: unknown status %q", ErrIllegalState, toStatus)
+	}
+	if !CurationRoleAllowed(viewer.Role, toStatus) {
+		return nil, ErrForbidden
+	}
 	a, ok := m.artifacts[artifactID]
 	if !ok {
 		return nil, ErrNotFound
 	}
-	// Role is evaluated before the transition graph or artifact state:
-	// the 403 never depends on existence.
-	ownWorkspace := viewer.WorkspaceID == a.WorkspaceID
-	switch toStatus {
-	case CurationReviewed, CurationDeprecated:
-		if !(viewer.Role == RoleAdmin || (viewer.Role == RolePublisher && ownWorkspace)) {
-			return nil, ErrForbidden
-		}
-	case CurationVerified:
-		if viewer.Role != RoleApprover && viewer.Role != RoleAdmin {
-			return nil, ErrForbidden
-		}
-	case CurationFeatured:
-		if viewer.Role != RoleAdmin {
-			return nil, ErrForbidden
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown status %q", ErrIllegalState, toStatus)
+	if (toStatus == CurationReviewed || toStatus == CurationDeprecated) &&
+		viewer.Role == RolePublisher && viewer.WorkspaceID != a.WorkspaceID {
+		return nil, ErrForbidden
 	}
 	cur, ok := m.curations[artifactID]
 	if !ok {
 		cur = &Curation{ArtifactID: artifactID, Status: CurationCommunity}
 	}
 	from := cur.Status
-	legal := false
-	for _, to := range allowedTransitions[from] {
-		if to == toStatus {
-			legal = true
-			break
-		}
-	}
-	if !legal {
+	if !CurationTransitionAllowed(from, toStatus) {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrIllegalState, from, toStatus)
 	}
 	if err := m.checkPromotion(a, toStatus); err != nil {
@@ -765,7 +835,8 @@ func (m *MemoryStore) CreateTombstone(_ context.Context, viewer Viewer, tb *Tomb
 	}
 	now := time.Now().UTC()
 	tb.At = now
-	m.tombstones[tombKey(tb.ArtifactID, tb.VersionID)] = tb
+	stored := *tb
+	m.tombstones[tombKey(tb.ArtifactID, tb.VersionID)] = &stored
 	return nil
 }
 
@@ -773,10 +844,12 @@ func (m *MemoryStore) GetTombstone(_ context.Context, artifactID, versionID stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if tb, ok := m.tombstones[tombKey(artifactID, versionID)]; ok {
-		return tb, nil
+		copied := *tb
+		return &copied, nil
 	}
 	if tb, ok := m.tombstones[tombKey(artifactID, "")]; ok {
-		return tb, nil
+		copied := *tb
+		return &copied, nil
 	}
 	return nil, ErrNotFound
 }
@@ -796,6 +869,7 @@ func (m *MemoryStore) AppendAudit(_ context.Context, e *AuditEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	copied := *e
+	copied.Detail = append([]byte(nil), e.Detail...)
 	copied.At = time.Now().UTC()
 	m.audit = append(m.audit, copied)
 	return nil
@@ -805,7 +879,120 @@ func (m *MemoryStore) AppendAudit(_ context.Context, e *AuditEntry) error {
 func (m *MemoryStore) AuditEntries() []AuditEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]AuditEntry{}, m.audit...)
+	out := make([]AuditEntry, len(m.audit))
+	for i, e := range m.audit {
+		e.Detail = append([]byte(nil), e.Detail...)
+		out[i] = e
+	}
+	return out
+}
+
+// AuditHeadHash returns the hash over all audit rows in append order.
+func (m *MemoryStore) AuditHeadHash(_ context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return HashAuditEntries(m.audit), nil
+}
+
+// ExpireSessions marks validating/validated sessions past their TTL expired.
+func (m *MemoryStore) ExpireSessions(_ context.Context, now time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.sessions {
+		if (s.State == SessionValidating || s.State == SessionValidated) && now.After(s.ExpiresAt) {
+			s.State = SessionExpired
+			n++
+		}
+	}
+	return n, nil
+}
+
+// PruneRetention removes failed/expired sessions older than 7 d and usage
+// windows older than 48 h (§6.5).
+func (m *MemoryStore) PruneRetention(_ context.Context, now time.Time) (RetentionResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var res RetentionResult
+	sessionCutoff := now.Add(-7 * 24 * time.Hour)
+	for id, s := range m.sessions {
+		if (s.State == SessionFailed || s.State == SessionExpired) && s.CreatedAt.Before(sessionCutoff) {
+			delete(m.sessions, id)
+			res.Sessions++
+		}
+	}
+	usageCutoff := now.Add(-48 * time.Hour)
+	for _, windows := range m.usage {
+		for w := range windows {
+			if w.Before(usageCutoff) {
+				delete(windows, w)
+				res.UsageWindows++
+			}
+		}
+	}
+	return res, nil
+}
+
+// ListCommittedSessions returns the newest committed sessions for tag-drift
+// reconciliation.
+func (m *MemoryStore) SessionStateCounts(_ context.Context) (map[string]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]int{}
+	for _, s := range m.sessions {
+		out[s.State]++
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ListCommittedSessions(_ context.Context, limit int) ([]PublishSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []PublishSession{}
+	for _, s := range m.sessions {
+		if s.State == SessionCommitted {
+			out = append(out, *cloneSession(s))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListStaleVerifications selects versions whose scan is missing or older
+// than olderThan for the budgeted nightly rescan sweep (§6.1).
+func (m *MemoryStore) ListStaleVerifications(_ context.Context, olderThan time.Time, limit int) ([]ScanTarget, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []ScanTarget{}
+	for _, v := range m.versions {
+		a := m.artifacts[v.ArtifactID]
+		if a == nil || m.tombstoned(a.ID, v.ID) != nil {
+			continue
+		}
+		ver := m.verifications[v.ID]
+		stale := ver == nil || len(ver.ScanSummary) == 0
+		if !stale {
+			if at, err := scanSummaryTime(ver.ScanSummary, m.clock()); err != nil || at.Before(olderThan) {
+				stale = true
+			}
+		}
+		if stale {
+			out = append(out, ScanTarget{VersionID: v.ID, WorkspaceID: a.WorkspaceID, Type: a.Type, Name: a.Name, Digest: v.Digest})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].VersionID < out[j].VersionID })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // compareSemVer orders two SemVer strings by numeric segments, prerelease
@@ -965,7 +1152,10 @@ func (m *MemoryStore) Search(_ context.Context, viewer Viewer, q SearchQuery) (*
 	}
 	items := []SearchItem{}
 	for _, r := range rows[start:end] {
-		items = append(items, SearchItem{Artifact: r.a, Latest: r.latest, Curation: r.cur, CosignStatus: r.cosign, Score: r.score})
+		items = append(items, SearchItem{
+			Artifact: cloneArtifact(r.a), Latest: cloneVersion(r.latest),
+			Curation: r.cur, CosignStatus: r.cosign, Score: r.score,
+		})
 	}
 	return &SearchResult{Items: items, Facets: facets, NextCursor: next}, nil
 }
@@ -1033,7 +1223,7 @@ func (m *MemoryStore) LoadIdempotency(_ context.Context, key string) (int, []byt
 	if !ok {
 		return 0, nil, false, nil
 	}
-	return rec.status, rec.body, true, nil
+	return rec.status, append([]byte(nil), rec.body...), true, nil
 }
 
 // SaveIdempotency is first-writer-wins: a concurrent duplicate cannot
@@ -1044,6 +1234,6 @@ func (m *MemoryStore) SaveIdempotency(_ context.Context, key string, status int,
 	if _, exists := m.idempotency[key]; exists {
 		return nil
 	}
-	m.idempotency[key] = idempotencyRecord{status: status, body: body}
+	m.idempotency[key] = idempotencyRecord{status: status, body: append([]byte(nil), body...)}
 	return nil
 }

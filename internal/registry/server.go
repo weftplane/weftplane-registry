@@ -33,13 +33,30 @@ type Server struct {
 	// backend's ExternalHost.
 	BackendExternalHost string
 
+	// BackendKind is the workspace mirror's backend_kind
+	// (ghcr|harbor|ecr|distribution); empty defaults to distribution.
+	BackendKind string
+
 	// ProbeInterval drives the degraded-mode health probe (§6.6); 0
 	// disables the goroutine (tests flip the flag directly).
 	ProbeInterval time.Duration
 
+	// Scanner runs Trivy scans for the verification hook and curation gate.
+	Scanner         Scanner
+	SessionTTL      time.Duration
+	ScanMaxAge      time.Duration
+	HookConcurrency int
+	// Jobs enables the operational sweeps when non-nil; nil disables them.
+	Jobs *JobConfig
+
 	degraded  atomic.Bool
 	stopProbe chan struct{}
+	jobsDone  chan struct{}
 	stopOnce  sync.Once
+
+	metrics  *Metrics
+	hookOnce sync.Once
+	hookSem  chan struct{}
 
 	now func() time.Time
 }
@@ -53,17 +70,20 @@ func NewServer(st store.Store, be oci.Backend, log *slog.Logger) *Server {
 		Store:   st,
 		Backend: be,
 		Log:     log,
+		metrics: newMetrics(),
 		now:     time.Now,
 	}
 	return s
 }
 
-// Start launches the background probe; Stop terminates it.
+// Start launches the background probe and configured jobs; Stop terminates
+// them.
 func (s *Server) Start() {
 	if s.ProbeInterval <= 0 {
 		s.ProbeInterval = 10 * time.Second
 	}
 	s.stopProbe = make(chan struct{})
+	stop := s.stopProbe
 	go func() {
 		t := time.NewTicker(s.ProbeInterval)
 		defer t.Stop()
@@ -77,18 +97,36 @@ func (s *Server) Start() {
 				} else if s.degraded.Swap(false) {
 					s.Log.Info("oci backend recovered")
 				}
-			case <-s.stopProbe:
+			case <-stop:
 				return
 			}
 		}
 	}()
+	if s.Jobs != nil {
+		done := make(chan struct{})
+		s.jobsDone = done
+		go func() {
+			defer close(done)
+			s.runJobs(stop)
+		}()
+	}
 }
 
-// Stop terminates the probe goroutine.
+const jobsShutdownTimeout = 5 * time.Second
+
+// Stop terminates the probe and job goroutines and waits for in-flight job
+// goroutines to exit (bounded by jobsShutdownTimeout).
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
 		if s.stopProbe != nil {
 			close(s.stopProbe)
+		}
+		if done := s.jobsDone; done != nil {
+			select {
+			case <-done:
+			case <-time.After(jobsShutdownTimeout):
+				s.Log.Warn("registry jobs did not exit before shutdown timeout")
+			}
 		}
 	})
 }
@@ -97,17 +135,50 @@ func (s *Server) Stop() {
 func (s *Server) SetDegraded(v bool) { s.degraded.Store(v) }
 func (s *Server) Degraded() bool     { return s.degraded.Load() }
 
+func (s *Server) sessionTTL() time.Duration {
+	if s.SessionTTL <= 0 {
+		return 30 * time.Minute
+	}
+	return s.SessionTTL
+}
+
+func (s *Server) scanMaxAge() time.Duration {
+	if s.ScanMaxAge <= 0 {
+		return store.DefaultMaxScanAge
+	}
+	return s.ScanMaxAge
+}
+
+func (s *Server) acquireHook(ctx context.Context) (func(), error) {
+	s.hookOnce.Do(func() {
+		size := s.HookConcurrency
+		if size <= 0 {
+			size = 4
+		}
+		s.hookSem = make(chan struct{}, size)
+	})
+	select {
+	case s.hookSem <- struct{}{}:
+		return func() { <-s.hookSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // Handler returns the full C2 surface plus health endpoints.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleOK)
 	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	mux.HandleFunc("GET /v1/search", s.handleSearch)
 	mux.HandleFunc("GET /v1/artifacts/{artifactId}", s.handleArtifactDetail)
 	mux.HandleFunc("GET /v1/artifacts/{artifactId}/versions", s.handleVersions)
+	mux.HandleFunc("GET /v1/artifacts/{artifactId}/versions/{version}", s.handleVersionDetail)
 	mux.HandleFunc("GET /v1/artifacts/{artifactId}/versions/{version}/verification", s.handleVerification)
 	mux.HandleFunc("POST /v1/workspaces/{ws}/publish/sessions", s.handleSessionCreate)
+	mux.HandleFunc("POST /v1/workspaces/{ws}/publish/stage", s.handleStage)
 	mux.HandleFunc("GET /v1/publish/sessions/{id}", s.handleSessionGet)
 	mux.HandleFunc("DELETE /v1/publish/sessions/{id}", s.handleSessionCancel)
 	mux.HandleFunc("PUT /v1/publish/sessions/{id}/manifest", s.handleSessionManifest)
@@ -123,6 +194,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/admin/tombstones", s.handleTombstoneCreate)
 	mux.HandleFunc("GET /v1/admin/tombstones", s.handleTombstoneGet)
 	mux.HandleFunc("POST /v1/admin/policy-state", s.handlePolicyState)
+	mux.HandleFunc("PUT /v1/admin/workspaces/{workspaceId}", s.handleWorkspaceUpsert)
 
 	return s.middleware(mux)
 }
@@ -294,36 +366,53 @@ func (s *Server) requireWorkspace(w http.ResponseWriter, r *http.Request, ws str
 	return v, true
 }
 
-// decodeStrict reads a JSON body with unknown-field rejection (§5.2: the
-// Registry is a contract endpoint, not lenient).
-func decodeStrict(r *http.Request, dst any, maxBytes int64) error {
+func readStrictBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if int64(len(body)) > maxBytes {
-		return errors.New("request body too large")
+		return nil, errors.New("request body too large")
 	}
+	return body, nil
+}
+
+func decodeStrictJSON(body []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("request body contains trailing data")
+		}
+		return err
+	}
 	return nil
+}
+
+// decodeStrict reads a JSON body with unknown-field rejection (§5.2: the
+// Registry is a contract endpoint, not lenient).
+func decodeStrict(r *http.Request, dst any, maxBytes int64) error {
+	body, err := readStrictBody(r, maxBytes)
+	if err != nil {
+		return err
+	}
+	return decodeStrictJSON(body, dst)
 }
 
 // decodeOptional is decodeStrict but tolerates an empty body.
 func decodeOptional(r *http.Request, dst any, maxBytes int64) error {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	body, err := readStrictBody(r, maxBytes)
 	if err != nil {
 		return err
 	}
 	if len(body) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	return decodeStrictJSON(body, dst)
 }
 
 // idempotencyKey scopes the header value to the caller's workspace and the

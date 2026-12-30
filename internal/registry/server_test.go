@@ -3,6 +3,7 @@ package registry
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +72,16 @@ func (e *testEnv) do(t *testing.T, method, path string, headers map[string]strin
 		}
 		rd = bytes.NewReader(raw)
 	}
+	return e.doReader(t, method, path, headers, rd)
+}
+
+func (e *testEnv) doRaw(t *testing.T, method, path string, headers map[string]string, raw string) (*http.Response, map[string]any) {
+	t.Helper()
+	return e.doReader(t, method, path, headers, strings.NewReader(raw))
+}
+
+func (e *testEnv) doReader(t *testing.T, method, path string, headers map[string]string, rd io.Reader) (*http.Response, map[string]any) {
+	t.Helper()
 	req, err := http.NewRequest(method, e.http.URL+path, rd)
 	if err != nil {
 		t.Fatal(err)
@@ -308,12 +320,101 @@ func TestDegradedMode(t *testing.T) {
 	}
 }
 
+func TestDegradedResolveSkipsLazyExternalHostDiscovery(t *testing.T) {
+	var tokenCalls atomic.Int32
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authorizationData": []map[string]any{{
+				"authorizationToken": base64.StdEncoding.EncodeToString([]byte("AWS:secret")),
+				"proxyEndpoint":      "https://ecr.example.test/",
+			}},
+		})
+	}))
+	defer tokenSrv.Close()
+	ecr := oci.NewECR("", "us-east-1", "AKIDEXAMPLE", "secretkey", "")
+	ecr.TokenEndpoint = tokenSrv.URL + "/"
+	ecr.Client = tokenSrv.Client()
+
+	e := newTestEnv(t)
+	e.publish(t, wsA, "degraded-resolve", "1.0.0")
+	e.srv.Backend = ecr
+	e.srv.SetDegraded(true)
+	path := "/v1/resolve?type=agent&name=degraded-resolve&version=1.0.0"
+	wantRepo := spec.RepoPath("acme", spec.TypeAgent, "degraded-resolve")
+
+	resp, body := e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(hDegraded) != degradedValue {
+		t.Fatalf("degraded resolve = %d: %v", resp.StatusCode, body)
+	}
+	if body["repo"] != wantRepo {
+		t.Fatalf("degraded resolve repo = %v, want host-less %s", body["repo"], wantRepo)
+	}
+	if tokenCalls.Load() != 0 {
+		t.Fatalf("degraded resolve triggered %d ECR token calls, want 0", tokenCalls.Load())
+	}
+
+	e.srv.BackendExternalHost = "configured.example.test"
+	resp, body = e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK || body["repo"] != "configured.example.test/"+wantRepo {
+		t.Fatalf("degraded resolve with configured host = %d: %v", resp.StatusCode, body)
+	}
+	if tokenCalls.Load() != 0 {
+		t.Fatalf("configured-host resolve triggered %d ECR token calls, want 0", tokenCalls.Load())
+	}
+
+	e.srv.BackendExternalHost = ""
+	if err := ecr.EnsureExternalHost(t.Context()); err != nil {
+		t.Fatalf("EnsureExternalHost: %v", err)
+	}
+	resp, body = e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK || body["repo"] != "ecr.example.test/"+wantRepo {
+		t.Fatalf("degraded resolve with learned host = %d: %v", resp.StatusCode, body)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("learned-host resolve token calls = %d, want 1", tokenCalls.Load())
+	}
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer badSrv.Close()
+	badECR := oci.NewECR("", "us-east-1", "AKIDEXAMPLE", "secretkey", "")
+	badECR.TokenEndpoint = badSrv.URL + "/"
+	badECR.Client = badSrv.Client()
+	e.srv.Backend = badECR
+	e.srv.SetDegraded(false)
+	resp, body = e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusServiceUnavailable || body["type"] != PBackendDown {
+		t.Fatalf("normal resolve without backend host = %d: %v", resp.StatusCode, body)
+	}
+}
+
 func TestStrictSchemaRejected(t *testing.T) {
 	e := newTestEnv(t)
 	resp, body := e.do(t, http.MethodPost, "/v1/workspaces/"+wsA+"/publish/sessions",
 		e.as(store.RolePublisher, wsA), map[string]any{"type": "agent", "bogusField": 1})
 	if resp.StatusCode != http.StatusBadRequest || body["type"] != PStrictSchema {
 		t.Fatalf("strict schema: %d %v", resp.StatusCode, body["type"])
+	}
+}
+
+func TestStrictSchemaRejectsTrailingJSON(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"agent"} {}`,
+		`{"type":"agent"} {"extra":true}`,
+		`{"type":"agent"} trailing`,
+	} {
+		e := newTestEnv(t)
+		resp, body := e.doRaw(t, http.MethodPost, "/v1/workspaces/"+wsA+"/publish/sessions",
+			e.as(store.RolePublisher, wsA), raw)
+		if resp.StatusCode != http.StatusBadRequest || body["type"] != PStrictSchema {
+			t.Fatalf("trailing JSON %q = %d %v, want 400 strict-schema", raw, resp.StatusCode, body)
+		}
+	}
+	var v map[string]any
+	if err := decodeStrictJSON([]byte("{\"a\":1}\n\t "), &v); err != nil {
+		t.Fatalf("trailing whitespace rejected: %v", err)
 	}
 }
 
@@ -482,6 +583,65 @@ func TestIdempotentCommitReplay(t *testing.T) {
 	}
 	if body["version"].(map[string]any)["id"] == "" {
 		t.Fatalf("replayed body malformed: %v", body)
+	}
+}
+
+func TestCommitCorruptIdempotencyRecordReturns500(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		record string
+	}{
+		{"status-zero", 0, `{"version":{"id":"v-1"}}`},
+		{"status-below-200", 199, `{"version":{"id":"v-1"}}`},
+		{"status-too-high", 600, `{"version":{"id":"v-1"}}`},
+		{"empty-body", http.StatusCreated, ""},
+		{"invalid-json-body", http.StatusCreated, `{"version":`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			desc, manifestDigest := e.fixture(t, wsA, "commit-corrupt", "1.0.0", "d")
+			sessID, ok := e.createSessionRaw(t, wsA, "commit-corrupt", "1.0.0", desc, nil)
+			if !ok {
+				t.Fatal("create failed")
+			}
+			if resp, _ := e.do(t, http.MethodPut, "/v1/publish/sessions/"+sessID+"/manifest",
+				e.as(store.RolePublisher, wsA), map[string]any{"manifestDigest": manifestDigest}); resp.StatusCode != http.StatusOK {
+				t.Fatal("manifest report failed")
+			}
+			path := "/v1/publish/sessions/" + sessID + "/commit"
+			req, err := http.NewRequest(http.MethodPost, path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Idempotency-Key", "commit-corrupt-key")
+			key := idempotencyKey(wsA, req)
+			if err := e.st.SaveIdempotency(t.Context(), key, tc.status, []byte(tc.record)); err != nil {
+				t.Fatal(err)
+			}
+			headers := e.as(store.RolePublisher, wsA)
+			headers["Idempotency-Key"] = "commit-corrupt-key"
+			resp, body := e.doRaw(t, http.MethodPost, path, headers, `{}`)
+			if resp.StatusCode != http.StatusInternalServerError || body["type"] != PInternal {
+				t.Fatalf("corrupt commit record = %d: %v", resp.StatusCode, body)
+			}
+			found := false
+			for _, entry := range e.st.AuditEntries() {
+				if entry.Action == "publish.commit" && entry.Outcome == "error" &&
+					strings.Contains(string(entry.Detail), "idempotency-corrupt") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("missing idempotency-corrupt audit entry")
+			}
+			resp, body = e.do(t, http.MethodGet, "/v1/publish/sessions/"+sessID,
+				e.as(store.RolePublisher, wsA), nil)
+			if resp.StatusCode != http.StatusOK || body["session"].(map[string]any)["state"] != store.SessionValidated {
+				t.Fatalf("session after corrupt replay = %d: %v", resp.StatusCode, body)
+			}
+		})
 	}
 }
 

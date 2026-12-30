@@ -135,6 +135,18 @@ func Verify(m *Material, manifestDigest string, roots *Roots) (status string, de
 }
 
 func verifyBundle(raw []byte, manifestDigest string, roots *Roots) (string, string) {
+	return verifyDSBEBundle(raw, roots, simpleSigningPayloadType, func(payload []byte) (string, string) {
+		if !payloadAttests(payload, manifestDigest) {
+			return StatusUntrusted, fmt.Sprintf("signed payload does not attest the manifest digest %s", manifestDigest)
+		}
+		return StatusVerified, ""
+	})
+}
+
+// verifyDSBEBundle verifies a sigstore bundle whose DSSE envelope carries
+// wantType, then applies check to the verified payload. check returns
+// StatusVerified on success, else the failure status and finding.
+func verifyDSBEBundle(raw []byte, roots *Roots, wantType string, check func(payload []byte) (string, string)) (string, string) {
 	var bundle sigstoreBundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
 		return StatusUntrusted, "bundle is not valid JSON: " + err.Error()
@@ -142,7 +154,7 @@ func verifyBundle(raw []byte, manifestDigest string, roots *Roots) (string, stri
 	if !bundleMediaTypes[bundle.MediaType] {
 		return StatusUntrusted, fmt.Sprintf("unsupported bundle mediaType %q", bundle.MediaType)
 	}
-	if bundle.DSSEEnvelope.PayloadType != simpleSigningPayloadType {
+	if bundle.DSSEEnvelope.PayloadType != wantType {
 		return StatusUntrusted, fmt.Sprintf("unsupported DSSE payloadType %q", bundle.DSSEEnvelope.PayloadType)
 	}
 	// The tlog gate runs before any trust decision: when Rekor keys are
@@ -204,10 +216,11 @@ func verifyBundle(raw []byte, manifestDigest string, roots *Roots) (string, stri
 	default:
 		return StatusUntrusted, "bundle has neither a certificate chain nor a key hint"
 	}
-	if !payloadAttests(payload, manifestDigest) {
-		return StatusUntrusted, fmt.Sprintf("signed payload does not attest the manifest digest %s", manifestDigest)
+	st, why := check(payload)
+	if st == StatusVerified && why == "" {
+		why = note
 	}
-	return StatusVerified, note
+	return st, why
 }
 
 // verifyChain validates leaf→(intermediates)→configured root at the given

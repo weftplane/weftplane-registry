@@ -5,11 +5,119 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/weftplane/weftplane-registry/internal/spec"
 )
+
+// DefaultMaxScanAge is the policy max age of a Trivy scan result (§5.3).
+const DefaultMaxScanAge = 7 * 24 * time.Hour
+
+// ScanClockSkew tolerates bounded clock drift between scanner and registry.
+const ScanClockSkew = 5 * time.Minute
+
+// DefaultQuotas applies when a workspace has no explicit quota row.
+var DefaultQuotas = Quotas{
+	PublishesPerHour: 60,
+	MaxArtifactBytes: 268435456,
+	MaxLayerBytes:    33554432,
+	MaxLayers:        8,
+	MaxOpenSessions:  5,
+}
+
+// Configurable is the runtime-tunable subset of store policy.
+type Configurable interface {
+	SetDefaultQuotas(Quotas)
+	SetMaxScanAge(time.Duration)
+}
+
+// ScanSummaryTime extracts and validates scanned_at from a scan summary.
+func ScanSummaryTime(summary []byte) (time.Time, error) {
+	return scanSummaryTime(summary, time.Now().UTC())
+}
+
+func scanSummaryTime(summary []byte, now time.Time) (time.Time, error) {
+	if len(summary) == 0 {
+		return time.Time{}, fmt.Errorf("%w: scan result missing", ErrPrecondition)
+	}
+	var s struct {
+		ScannedAt time.Time `json:"scanned_at"`
+	}
+	if err := json.Unmarshal(summary, &s); err != nil {
+		return time.Time{}, fmt.Errorf("%w: scan result unparseable", ErrPrecondition)
+	}
+	if s.ScannedAt.IsZero() {
+		return time.Time{}, fmt.Errorf("%w: scan result missing scanned_at", ErrPrecondition)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	at := s.ScannedAt.UTC()
+	if at.After(now.UTC().Add(ScanClockSkew)) {
+		return time.Time{}, fmt.Errorf("%w: scan result scanned_at is in the future", ErrPrecondition)
+	}
+	return at, nil
+}
+
+// CheckScanFresh enforces the promotion freshness gate: a scan result is
+// mandatory, must be younger than maxAge, and must not be timestamped beyond
+// the allowed clock skew into the future.
+func CheckScanFresh(summary []byte, now time.Time, maxAge time.Duration) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	at, err := scanSummaryTime(summary, now)
+	if err != nil {
+		return err
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultMaxScanAge
+	}
+	if now.Sub(at) > maxAge {
+		return fmt.Errorf("%w: scan result older than policy max age", ErrPrecondition)
+	}
+	return nil
+}
+
+// ScanHistoryEntry is one scan_history row (§4.3/§6.1).
+type ScanHistoryEntry struct {
+	ID          int64
+	VersionID   string
+	ScanSummary []byte
+	ScannedAt   time.Time
+}
+
+// ScanTarget is one version selected by the rescan sweep.
+type ScanTarget struct {
+	VersionID   string
+	WorkspaceID string
+	Type        spec.Type
+	Name        string
+	Digest      string
+}
+
+// RetentionResult reports rows removed by the retention job.
+type RetentionResult struct {
+	Sessions     int64
+	UsageWindows int64
+}
+
+// HashAuditEntries computes the weekly audit head hash over ordered rows.
+func HashAuditEntries(entries []AuditEntry) string {
+	h := sha256.New()
+	for _, e := range entries {
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00",
+			e.At.UTC().Format(time.RFC3339Nano), e.Actor, e.WorkspaceID, e.Action, e.Subject, e.Outcome, e.RequestID)
+		h.Write(e.Detail)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // Curation statuses (§4.3).
 const (
@@ -19,6 +127,48 @@ const (
 	CurationFeatured   = "featured"
 	CurationDeprecated = "deprecated"
 )
+
+var allowedTransitions = map[string][]string{
+	CurationCommunity:  {CurationReviewed, CurationDeprecated},
+	CurationReviewed:   {CurationVerified, CurationDeprecated},
+	CurationVerified:   {CurationFeatured, CurationDeprecated},
+	CurationFeatured:   {CurationDeprecated},
+	CurationDeprecated: {CurationVerified},
+}
+
+// CurationTargetStatus reports whether to is a transition target.
+func CurationTargetStatus(to string) bool {
+	switch to {
+	case CurationReviewed, CurationVerified, CurationFeatured, CurationDeprecated:
+		return true
+	}
+	return false
+}
+
+// CurationTransitionAllowed reports whether the curation state machine permits
+// from -> to.
+func CurationTransitionAllowed(from, to string) bool {
+	for _, candidate := range allowedTransitions[from] {
+		if candidate == to {
+			return true
+		}
+	}
+	return false
+}
+
+// CurationRoleAllowed is the static role gate for curation targets. Ownership
+// is checked separately for publisher review/deprecation transitions.
+func CurationRoleAllowed(role, to string) bool {
+	switch to {
+	case CurationReviewed, CurationDeprecated:
+		return role == RoleAdmin || role == RolePublisher
+	case CurationVerified:
+		return role == RoleApprover || role == RoleAdmin
+	case CurationFeatured:
+		return role == RoleAdmin
+	}
+	return false
+}
 
 // Verification states (§4.3).
 const (
@@ -229,6 +379,11 @@ type Store interface {
 	CreateSession(ctx context.Context, s *PublishSession) error
 	GetSession(ctx context.Context, id string) (*PublishSession, error)
 	UpdateSession(ctx context.Context, s *PublishSession) error
+	ExpireSessions(ctx context.Context, now time.Time) (int, error)
+	PruneRetention(ctx context.Context, now time.Time) (RetentionResult, error)
+	ListCommittedSessions(ctx context.Context, limit int) ([]PublishSession, error)
+	ListStaleVerifications(ctx context.Context, olderThan time.Time, limit int) ([]ScanTarget, error)
+	AuditHeadHash(ctx context.Context) (string, error)
 
 	// Quotas and usage (§4.4). CountPublishes counts publishes in the
 	// window starting at windowStart; BumpPublishUsage increments the same

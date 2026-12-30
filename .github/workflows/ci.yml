@@ -76,7 +76,72 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -race -count=1 ./...
+
+  helm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      - name: Lint chart
+        run: helm lint chart
+      - name: Render chart scenarios
+        run: |
+          set -euo pipefail
+          helm template weftplane-registry chart >/dev/null
+          helm template weftplane-registry chart \
+            --set service.type=NodePort \
+            --set 'imagePullSecrets[0].name=ghcr-pull' \
+            --set tls.secretRef=tls-secret \
+            --set backend.kind=ecr \
+            --set backend.url=https://123456789012.dkr.ecr.us-east-1.amazonaws.com \
+            --set backend.externalHost=ecr.example.test \
+            --set backend.ecr.region=us-east-1 \
+            --set backend.ecr.existingSecret=ecr-creds \
+            --set-string 'verification.fulcioRoot=-----BEGIN CERTIFICATE-----' \
+            --set-string 'verification.identity=.*' \
+            --set verification.scannerURL=http://scanner.scan.svc:8080/scan \
+            --set networkPolicy.enabled=false >/tmp/registry-rendered.yaml
+          grep -q 'kind: Deployment' /tmp/registry-rendered.yaml
+          grep -q 'kind: Secret' /tmp/registry-rendered.yaml
+          grep -q 'REGISTRY_AWS_ACCESS_KEY_ID' /tmp/registry-rendered.yaml
+          grep -q 'REGISTRY_BACKEND_EXTERNAL_HOST' /tmp/registry-rendered.yaml
+          grep -q 'ecr.example.test' /tmp/registry-rendered.yaml
+          grep -q 'WEFTPLANE_TLS_CERT' /tmp/registry-rendered.yaml
+          grep -q 'name: ghcr-pull' /tmp/registry-rendered.yaml
+          grep -q 'type: NodePort' /tmp/registry-rendered.yaml
+          if grep -q 'kind: NetworkPolicy' /tmp/registry-rendered.yaml; then
+            echo 'networkPolicy.enabled=false still rendered NetworkPolicy'
+            exit 1
+          fi
+          if helm template weftplane-registry chart --set-string 'verification.identity=.*' >/dev/null 2>&1; then
+            echo 'identity-only verification roots should fail rendering'
+            exit 1
+          fi
+      - name: Assert default quota and NetworkPolicy rendering
+        run: |
+          set -euo pipefail
+          helm template weftplane-registry chart >/tmp/registry-default.yaml
+          artifact_bytes="$(grep -A1 'name: REGISTRY_QUOTA_MAX_ARTIFACT_BYTES' /tmp/registry-default.yaml | sed -n 's/.*value:[[:space:]]*"\(.*\)"/\1/p')"
+          layer_bytes="$(grep -A1 'name: REGISTRY_QUOTA_MAX_LAYER_BYTES' /tmp/registry-default.yaml | sed -n 's/.*value:[[:space:]]*"\(.*\)"/\1/p')"
+          if [ "$artifact_bytes" != "268435456" ]; then
+            echo "REGISTRY_QUOTA_MAX_ARTIFACT_BYTES rendered as: ${artifact_bytes}"
+            exit 1
+          fi
+          if [ "$layer_bytes" != "33554432" ]; then
+            echo "REGISTRY_QUOTA_MAX_LAYER_BYTES rendered as: ${layer_bytes}"
+            exit 1
+          fi
+          if grep -Eq 'value: "?[0-9]+(\.[0-9]+)?[eE][+-]?[0-9]+' /tmp/registry-default.yaml; then
+            echo 'scientific-notation env value rendered'
+            exit 1
+          fi
+          grep -q 'kind: NetworkPolicy' /tmp/registry-default.yaml
+          grep -q 'app.kubernetes.io/name: weftplane-postgres' /tmp/registry-default.yaml
 
   docker-build:
     # Build (no push) so Dockerfile breakage cannot survive green CI

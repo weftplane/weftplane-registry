@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,10 @@ import (
 // schema `registry` per design-registry.md §4.
 type PGStore struct {
 	pool *pgxpool.Pool
+
+	cfgMu         sync.RWMutex
+	maxScanAge    time.Duration
+	defaultQuotas Quotas
 }
 
 func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
@@ -40,7 +46,43 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &PGStore{pool: pool}, nil
+	return &PGStore{pool: pool, maxScanAge: DefaultMaxScanAge, defaultQuotas: DefaultQuotas}, nil
+}
+
+// SetDefaultQuotas overrides the fallback workspace quotas.
+func (s *PGStore) SetDefaultQuotas(q Quotas) {
+	s.cfgMu.Lock()
+	s.defaultQuotas = q
+	s.cfgMu.Unlock()
+}
+
+// SetMaxScanAge overrides the scan freshness window.
+func (s *PGStore) SetMaxScanAge(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.cfgMu.Lock()
+	s.maxScanAge = d
+	s.cfgMu.Unlock()
+}
+
+func (s *PGStore) scanAge() time.Duration {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	if s.maxScanAge <= 0 {
+		return DefaultMaxScanAge
+	}
+	return s.maxScanAge
+}
+
+func (s *PGStore) quotas() Quotas {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	q := s.defaultQuotas
+	if q == (Quotas{}) {
+		return DefaultQuotas
+	}
+	return q
 }
 
 func (s *PGStore) Close() { s.pool.Close() }
@@ -262,7 +304,11 @@ func (s *PGStore) GetQuotas(ctx context.Context, workspaceID string) (Quotas, er
 	if !exists {
 		return Quotas{}, ErrNoWorkspace
 	}
-	if _, err := s.pool.Exec(ctx, `INSERT INTO registry.publish_quotas (workspace_id) VALUES ($1) ON CONFLICT (workspace_id) DO NOTHING`, id); err != nil {
+	qd := s.quotas()
+	if _, err := s.pool.Exec(ctx, `INSERT INTO registry.publish_quotas
+		(workspace_id, publishes_per_hour, max_artifact_bytes, max_layer_bytes, max_layers, max_open_sessions)
+		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (workspace_id) DO NOTHING`,
+		id, qd.PublishesPerHour, qd.MaxArtifactBytes, qd.MaxLayerBytes, qd.MaxLayers, qd.MaxOpenSessions); err != nil {
 		return Quotas{}, err
 	}
 	var q Quotas
@@ -433,6 +479,16 @@ func (s *PGStore) CommitVersion(ctx context.Context, in *CommitInput) (*Version,
 			vid, orStr(v.CosignStatus, CosignUnsigned), v.CosignDetails, nstr(v.SBOMDigest), nstr(v.SBOMMT),
 			nstr(v.ProvenanceDigest), orStr(v.ProvenanceStatus, ProvenanceAbsent), v.ScanSummary); err != nil {
 			return nil, nil, err
+		}
+		if len(v.ScanSummary) > 0 {
+			at, perr := ScanSummaryTime(v.ScanSummary)
+			if perr != nil {
+				at = time.Now().UTC()
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO registry.scan_history (version_id, scan_summary, scanned_at) VALUES ($1,$2,$3)`,
+				vid, v.ScanSummary, at); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE registry.artifacts SET latest_version_id = $1, updated_at = now() WHERE id = $2`, vid, aID); err != nil {
@@ -995,21 +1051,11 @@ func (s *PGStore) GetCuration(ctx context.Context, viewer Viewer, artifactID str
 // curationRoleAllowed is the static role gate: it never depends
 // on artifact existence.
 func curationRoleAllowed(role, toStatus string) bool {
-	switch toStatus {
-	case CurationReviewed, CurationDeprecated:
-		return role == RoleAdmin || role == RolePublisher
-	case CurationVerified:
-		return role == RoleApprover || role == RoleAdmin
-	case CurationFeatured:
-		return role == RoleAdmin
-	}
-	return false
+	return CurationRoleAllowed(role, toStatus)
 }
 
 func (s *PGStore) TransitionCuration(ctx context.Context, viewer Viewer, artifactID, toStatus, actor, reason string) (*Curation, error) {
-	switch toStatus {
-	case CurationReviewed, CurationDeprecated, CurationVerified, CurationFeatured:
-	default:
+	if !CurationTargetStatus(toStatus) {
 		return nil, fmt.Errorf("%w: unknown status %q", ErrIllegalState, toStatus)
 	}
 	if !curationRoleAllowed(viewer.Role, toStatus) {
@@ -1045,17 +1091,13 @@ func (s *PGStore) TransitionCuration(ctx context.Context, viewer Viewer, artifac
 	} else if err != nil {
 		return nil, err
 	}
-	legal := false
-	for _, to := range allowedTransitions[from] {
-		if to == toStatus {
-			legal = true
-			break
-		}
-	}
-	if !legal {
+	if !CurationTransitionAllowed(from, toStatus) {
 		return nil, fmt.Errorf("%w: %s -> %s", ErrIllegalState, from, toStatus)
 	}
-	if latest.Valid && latest.V != "" {
+	if toStatus == CurationVerified || toStatus == CurationFeatured {
+		if !latest.Valid || latest.V == "" {
+			return nil, fmt.Errorf("%w: artifact has no version", ErrPrecondition)
+		}
 		lv, ok := uid(latest.V)
 		if !ok {
 			return nil, ErrIllegalState
@@ -1067,24 +1109,20 @@ func (s *PGStore) TransitionCuration(ctx context.Context, viewer Viewer, artifac
 			FROM registry.artifact_versions v
 			LEFT JOIN registry.verifications x ON x.version_id = v.id
 			WHERE v.id = $1`, lv).Scan(&policy, &cosign, &scanSummary); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("%w: latest version not found", ErrPrecondition)
+			}
 			return nil, err
 		}
 		// §5.2 #9: pending gates only verified/featured promotion.
-		if policy == PolicyPending && (toStatus == CurationVerified || toStatus == CurationFeatured) {
+		if policy == PolicyPending {
 			return nil, ErrPolicyPending
 		}
-		if toStatus == CurationVerified {
-			if !cosign.Valid || cosign.V != CosignVerified {
-				return nil, fmt.Errorf("%w: cosign status must be verified, have %q", ErrPrecondition, cosign.V)
-			}
-			var scan struct {
-				ScannedAt time.Time `json:"scanned_at"`
-			}
-			if len(scanSummary) > 0 && json.Unmarshal(scanSummary, &scan) == nil && !scan.ScannedAt.IsZero() {
-				if time.Since(scan.ScannedAt) > maxScanAge {
-					return nil, fmt.Errorf("%w: scan result older than policy max age", ErrPrecondition)
-				}
-			}
+		if !cosign.Valid || cosign.V != CosignVerified {
+			return nil, fmt.Errorf("%w: cosign status must be verified, have %q", ErrPrecondition, cosign.V)
+		}
+		if err := CheckScanFresh(scanSummary, time.Now().UTC(), s.scanAge()); err != nil {
+			return nil, err
 		}
 	}
 	var updatedAt time.Time
@@ -1355,22 +1393,44 @@ func (s *PGStore) UpsertVerification(ctx context.Context, v *Verification) error
 	if !ok {
 		return ErrNotFound
 	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
 	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registry.artifact_versions WHERE id = $1)`, id).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM registry.artifact_versions WHERE id = $1)`, id).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
 		return ErrNotFound
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO registry.verifications
+	var prev []byte
+	err = tx.QueryRow(ctx, `SELECT scan_summary FROM registry.verifications WHERE version_id = $1`, id).Scan(&prev)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO registry.verifications
 		(version_id, cosign_status, cosign_details, sbom_digest, sbom_mt, provenance_digest, provenance_status, scan_summary)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (version_id) DO UPDATE SET cosign_status = EXCLUDED.cosign_status, cosign_details = EXCLUDED.cosign_details,
 			sbom_digest = EXCLUDED.sbom_digest, sbom_mt = EXCLUDED.sbom_mt, provenance_digest = EXCLUDED.provenance_digest,
 			provenance_status = EXCLUDED.provenance_status, scan_summary = EXCLUDED.scan_summary, verified_at = now()`,
 		id, orStr(v.CosignStatus, CosignUnsigned), v.CosignDetails, nstr(v.SBOMDigest), nstr(v.SBOMMT),
-		nstr(v.ProvenanceDigest), orStr(v.ProvenanceStatus, ProvenanceAbsent), v.ScanSummary)
-	return err
+		nstr(v.ProvenanceDigest), orStr(v.ProvenanceStatus, ProvenanceAbsent), v.ScanSummary); err != nil {
+		return err
+	}
+	if len(v.ScanSummary) > 0 && !bytes.Equal(prev, v.ScanSummary) {
+		at, perr := ScanSummaryTime(v.ScanSummary)
+		if perr != nil {
+			at = time.Now().UTC()
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO registry.scan_history (version_id, scan_summary, scanned_at) VALUES ($1,$2,$3)`,
+			id, v.ScanSummary, at); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PGStore) AppendAudit(ctx context.Context, e *AuditEntry) error {
@@ -1594,4 +1654,147 @@ func (s *PGStore) SaveIdempotency(ctx context.Context, key string, status int, b
 		return nil
 	}
 	return nil
+}
+
+// SessionStateCounts returns current publish session counts by state.
+func (s *PGStore) SessionStateCounts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT state, count(*) FROM registry.publish_sessions GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var state string
+		var n int
+		if err := rows.Scan(&state, &n); err != nil {
+			return nil, err
+		}
+		out[state] = n
+	}
+	return out, rows.Err()
+}
+
+// ExpireSessions marks validating/validated sessions past their TTL expired.
+func (s *PGStore) ExpireSessions(ctx context.Context, now time.Time) (int, error) {
+	ct, err := s.pool.Exec(ctx, `UPDATE registry.publish_sessions SET state = 'expired'
+		WHERE state IN ('validating','validated') AND expires_at < $1`, now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	return int(ct.RowsAffected()), nil
+}
+
+// PruneRetention removes failed/expired sessions older than 7 d and usage
+// windows older than 48 h (§6.5).
+func (s *PGStore) PruneRetention(ctx context.Context, now time.Time) (RetentionResult, error) {
+	var res RetentionResult
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback(ctx)
+	ct, err := tx.Exec(ctx, `DELETE FROM registry.publish_sessions
+		WHERE state IN ('failed','expired') AND created_at < $1`, now.Add(-7*24*time.Hour).UTC())
+	if err != nil {
+		return res, err
+	}
+	res.Sessions = ct.RowsAffected()
+	ct, err = tx.Exec(ctx, `DELETE FROM registry.publish_usage WHERE window_start < $1`, now.Add(-48*time.Hour).UTC())
+	if err != nil {
+		return res, err
+	}
+	res.UsageWindows = ct.RowsAffected()
+	return res, tx.Commit(ctx)
+}
+
+// ListCommittedSessions returns the newest committed sessions for tag-drift
+// reconciliation.
+func (s *PGStore) ListCommittedSessions(ctx context.Context, limit int) ([]PublishSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id::text, workspace_id::text, artifact_key, version, state, spec_digest,
+		manifest_digest, validation_report, requested_by, created_at, expires_at, committed_at
+		FROM registry.publish_sessions WHERE state = 'committed'
+		ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PublishSession{}
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *sess)
+	}
+	return out, rows.Err()
+}
+
+// ListStaleVerifications selects versions whose scan is missing or older
+// than olderThan for the budgeted nightly rescan sweep (§6.1).
+func (s *PGStore) ListStaleVerifications(ctx context.Context, olderThan time.Time, limit int) ([]ScanTarget, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `SELECT v.id::text, a.workspace_id::text, a.type, a.name, v.digest, x.scan_summary
+		FROM registry.artifact_versions v
+		JOIN registry.artifacts a ON a.id = v.artifact_id
+		LEFT JOIN registry.verifications x ON x.version_id = v.id
+		WHERE NOT EXISTS (SELECT 1 FROM registry.tombstones t
+			WHERE t.artifact_id = v.artifact_id AND (t.version_id = v.id OR t.version_id IS NULL))
+		ORDER BY v.published_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ScanTarget{}
+	for rows.Next() {
+		var t ScanTarget
+		var typ string
+		var summary []byte
+		if err := rows.Scan(&t.VersionID, &t.WorkspaceID, &typ, &t.Name, &t.Digest, &summary); err != nil {
+			return nil, err
+		}
+		t.Type = spec.Type(typ)
+		stale := len(summary) == 0
+		if !stale {
+			if at, err := ScanSummaryTime(summary); err != nil || at.Before(olderThan) {
+				stale = true
+			}
+		}
+		if stale {
+			out = append(out, t)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// AuditHeadHash returns the hash over all audit rows in append order.
+func (s *PGStore) AuditHeadHash(ctx context.Context) (string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT at, actor, workspace_id::text, action, subject, outcome, detail, coalesce(request_id,'')
+		FROM registry.registry_audit ORDER BY id`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var entries []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var ws sql.Null[string]
+		if err := rows.Scan(&e.At, &e.Actor, &ws, &e.Action, &e.Subject, &e.Outcome, &e.Detail, &e.RequestID); err != nil {
+			return "", err
+		}
+		e.WorkspaceID = ws.V
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return HashAuditEntries(entries), nil
 }

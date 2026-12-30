@@ -86,11 +86,49 @@ type Backend interface {
 	FindSignature(ctx context.Context, repo, manifestDigest string) ([][]byte, bool, error)
 }
 
+// Attachment kinds located by the verification hooks (§6.1).
+const (
+	AttachmentSBOM       = "sbom"
+	AttachmentProvenance = "provenance"
+	AttachmentScan       = "scan"
+)
+
+// Attachment is one verification attachment fetched from the backend.
+type Attachment struct {
+	Kind      string
+	Digest    string
+	MediaType string
+	Content   []byte
+}
+
+const (
+	maxAttachmentReferrerDepth = 8
+	maxAttachmentReferrers     = 128
+)
+
+type attachmentWalk struct {
+	visited map[string]bool
+	total   int
+}
+
+// AttachmentFinder is implemented by backends that can discover SBOM,
+// provenance, and scan attachments. The legacy .sig tag and referrers index
+// remain the signature lookup path (FindSignature).
+type AttachmentFinder interface {
+	FindAttachments(ctx context.Context, repo, manifestDigest string) ([]Attachment, error)
+}
+
 // ExternalHoster is implemented by backends that can report the externally
 // reachable host their repos resolve against (S2 H-1). Adapter push/pull
 // paths stay host-less; only response shaping prefixes the host.
 type ExternalHoster interface {
 	ExternalHost() string
+}
+
+// HostEnsurer is implemented by backends whose external host is only known
+// after an authentication exchange (ECR's token response carries proxyEndpoint).
+type HostEnsurer interface {
+	EnsureExternalHost(ctx context.Context) error
 }
 
 // RepoPath builds the C3 repo path and rejects traversal before any

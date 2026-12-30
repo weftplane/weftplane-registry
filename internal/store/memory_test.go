@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,11 @@ import (
 )
 
 func testCtx() context.Context { return context.Background() }
+
+func freshScanSummary() []byte {
+	b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().UTC(), "status": "ok"})
+	return b
+}
 
 func seed(t *testing.T) *MemoryStore {
 	t.Helper()
@@ -31,7 +38,7 @@ func commit(t *testing.T, m *MemoryStore, ws, name, version, digest string) (*Ve
 		Artifact:     &Artifact{WorkspaceID: ws, Type: spec.TypeAgent, Name: name, Description: "d"},
 		Version:      &Version{Version: version, Digest: digest, ManifestMT: spec.ConfigMediaType(spec.TypeAgent), ConfigDigest: "sha256:" + strings.Repeat("ab", 32), SizeBytes: 10, LayerCount: 1, PublishedBy: "u1", PolicyState: PolicyClear},
 		Tags:         []TagRow{{Tag: spec.VersionTag(version), Kind: "version"}},
-		Verification: &Verification{CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent},
+		Verification: &Verification{CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: freshScanSummary()},
 	})
 }
 
@@ -262,6 +269,182 @@ func TestCurationLadder(t *testing.T) {
 	}
 }
 
+func TestCurationScanGateRequiresFreshScan(t *testing.T) {
+	stale := func() []byte {
+		b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().Add(-8 * 24 * time.Hour)})
+		return b
+	}()
+	future := func() []byte {
+		b, _ := json.Marshal(map[string]any{"scanned_at": time.Now().Add(10 * time.Minute)})
+		return b
+	}()
+	cases := []struct {
+		name    string
+		summary []byte
+		want    string
+	}{
+		{"missing", nil, "scan result missing"},
+		{"malformed", []byte(`{not-json`), "scan result unparseable"},
+		{"missing_scanned_at", []byte(`{"status":"ok"}`), "missing scanned_at"},
+		{"stale", stale, "older than policy max age"},
+		{"future", future, "scanned_at is in the future"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := seed(t)
+			ctx := testCtx()
+			v, conflict, err := m.CommitVersion(ctx, &CommitInput{
+				Artifact:     &Artifact{WorkspaceID: "ws-a", Type: spec.TypeAgent, Name: "gate-" + tc.name, Description: "d"},
+				Version:      &Version{Version: "1.0.0", Digest: dig1, ManifestMT: spec.ConfigMediaType(spec.TypeAgent), ConfigDigest: "sha256:" + strings.Repeat("ab", 32), SizeBytes: 10, LayerCount: 1, PublishedBy: "u1", PolicyState: PolicyClear},
+				Tags:         []TagRow{{Tag: spec.VersionTag("1.0.0"), Kind: "version"}},
+				Verification: &Verification{CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: tc.summary},
+			})
+			if err != nil || conflict != nil {
+				t.Fatalf("commit: %v %v", err, conflict)
+			}
+			pub := Viewer{WorkspaceID: "ws-a", Role: RolePublisher}
+			app := Viewer{WorkspaceID: "ws-a", Role: RoleApprover}
+			if _, err := m.TransitionCuration(ctx, pub, v.ArtifactID, CurationReviewed, "pub", ""); err != nil {
+				t.Fatalf("reviewed: %v", err)
+			}
+			_, err = m.TransitionCuration(ctx, app, v.ArtifactID, CurationVerified, "app", "")
+			if !errors.Is(err, ErrPrecondition) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("verified = %v, want ErrPrecondition containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFeaturedRequiresFreshScan(t *testing.T) {
+	m := seed(t)
+	ctx := testCtx()
+	v, _, err := commit(t, m, "ws-a", "featured-gate", "1.0.0", dig1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := Viewer{WorkspaceID: "ws-a", Role: RolePublisher}
+	app := Viewer{WorkspaceID: "ws-a", Role: RoleApprover}
+	admin := Viewer{WorkspaceID: "ws-a", Role: RoleAdmin}
+	if _, err := m.TransitionCuration(ctx, pub, v.ArtifactID, CurationReviewed, "pub", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.TransitionCuration(ctx, app, v.ArtifactID, CurationVerified, "app", ""); err != nil {
+		t.Fatalf("fresh scan should verify: %v", err)
+	}
+	stale, _ := json.Marshal(map[string]any{"scanned_at": time.Now().Add(-8 * 24 * time.Hour)})
+	if err := m.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: stale}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.TransitionCuration(ctx, admin, v.ArtifactID, CurationFeatured, "admin", ""); !errors.Is(err, ErrPrecondition) || !strings.Contains(err.Error(), "older than policy max age") {
+		t.Fatalf("featured with stale scan = %v, want ErrPrecondition", err)
+	}
+}
+
+func TestVerificationScanHistoryIdempotent(t *testing.T) {
+	m := seed(t)
+	ctx := testCtx()
+	v, _, err := commit(t, m, "ws-a", "scan-history", "1.0.0", dig1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist := m.ScanHistory(v.ID)
+	if len(hist) != 1 {
+		t.Fatalf("commit scan history = %d rows, want 1", len(hist))
+	}
+	ver, err := m.GetVerification(ctx, Viewer{WorkspaceID: "ws-a", Role: RoleViewer}, v.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UpsertVerification(ctx, ver); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.ScanHistory(v.ID)) != 1 {
+		t.Fatalf("identical scan replay appended history: %d", len(m.ScanHistory(v.ID)))
+	}
+	ver.ScanSummary = []byte(fmt.Sprintf(`{"scanned_at":%q,"status":"rescan"}`, time.Now().UTC().Format(time.RFC3339Nano)))
+	if err := m.UpsertVerification(ctx, ver); err != nil {
+		t.Fatal(err)
+	}
+	hist = m.ScanHistory(v.ID)
+	if len(hist) != 2 || !strings.Contains(string(hist[1].ScanSummary), "rescan") {
+		t.Fatalf("history after rescan = %+v", hist)
+	}
+}
+
+func TestSweeperRetentionAndReconciliationQueries(t *testing.T) {
+	m := seed(t)
+	ctx := testCtx()
+	now := time.Now().UTC()
+	mk := func(id, state string, created, expires time.Time) {
+		t.Helper()
+		if err := m.CreateSession(ctx, &PublishSession{ID: id, WorkspaceID: "ws-a", ArtifactKey: "agent/a", Version: "1.0.0", State: state, CreatedAt: created, ExpiresAt: expires, ManifestDigest: dig1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(NewUUID(), SessionValidating, now.Add(-2*time.Hour), now.Add(-time.Hour))
+	mk(NewUUID(), SessionValidated, now.Add(-time.Hour), now.Add(time.Hour))
+	mk(NewUUID(), SessionFailed, now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	mk(NewUUID(), SessionExpired, now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	mk(NewUUID(), SessionCommitted, now.Add(-time.Minute), now.Add(30*time.Minute))
+
+	n, err := m.ExpireSessions(ctx, now)
+	if err != nil || n != 1 {
+		t.Fatalf("expire = %d %v, want 1", n, err)
+	}
+	res, err := m.PruneRetention(ctx, now)
+	if err != nil || res.Sessions != 2 {
+		t.Fatalf("retention = %+v %v, want 2 sessions", res, err)
+	}
+	committed, err := m.ListCommittedSessions(ctx, 10)
+	if err != nil || len(committed) != 1 || committed[0].State != SessionCommitted {
+		t.Fatalf("committed sessions = %+v %v", committed, err)
+	}
+	_, _ = m.BumpPublishUsage(ctx, "ws-a", now.Add(-72*time.Hour))
+	_, _ = m.BumpPublishUsage(ctx, "ws-a", now.Add(-time.Hour))
+	if res, _ = m.PruneRetention(ctx, now); res.UsageWindows != 1 {
+		t.Fatalf("retention usage windows = %+v, want 1", res)
+	}
+}
+
+func TestListStaleVerifications(t *testing.T) {
+	m := seed(t)
+	ctx := testCtx()
+	fresh, _, _ := commit(t, m, "ws-a", "fresh-scan", "1.0.0", dig1)
+	oldSummary, _ := json.Marshal(map[string]any{"scanned_at": time.Now().UTC().Add(-8 * 24 * time.Hour)})
+	stale, _, _ := m.CommitVersion(ctx, &CommitInput{
+		Artifact:     &Artifact{WorkspaceID: "ws-a", Type: spec.TypeAgent, Name: "stale-scan", Description: "d"},
+		Version:      &Version{Version: "1.0.0", Digest: dig2, ManifestMT: spec.ConfigMediaType(spec.TypeAgent), ConfigDigest: "sha256:" + strings.Repeat("ab", 32), SizeBytes: 10, LayerCount: 1, PublishedBy: "u1", PolicyState: PolicyClear},
+		Tags:         []TagRow{{Tag: spec.VersionTag("1.0.0"), Kind: "version"}},
+		Verification: &Verification{CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: oldSummary},
+	})
+	if stale == nil || fresh == nil {
+		t.Fatal("commit failed")
+	}
+	targets, err := m.ListStaleVerifications(ctx, time.Now().UTC().Add(-7*24*time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].VersionID != stale.ID {
+		t.Fatalf("stale targets = %+v, want only %s", targets, stale.ID)
+	}
+}
+
+func TestAuditHeadHash(t *testing.T) {
+	m := seed(t)
+	ctx := testCtx()
+	h0, err := m.AuditHeadHash(ctx)
+	if err != nil || len(h0) != 64 {
+		t.Fatalf("empty hash = %q %v", h0, err)
+	}
+	_ = m.AppendAudit(ctx, &AuditEntry{Actor: "u1", Action: "publish", Subject: "x", Outcome: "ok"})
+	h1, _ := m.AuditHeadHash(ctx)
+	_ = m.AppendAudit(ctx, &AuditEntry{Actor: "u2", Action: "curate", Subject: "x", Outcome: "ok"})
+	h2, _ := m.AuditHeadHash(ctx)
+	if h1 == h0 || h2 == h1 || len(h2) != 64 {
+		t.Fatalf("hashes did not chain: %q %q %q", h0, h1, h2)
+	}
+}
+
 func TestTombstoneVisibility(t *testing.T) {
 	m := seed(t)
 	ctx := testCtx()
@@ -365,5 +548,32 @@ func TestSessionLifecycle(t *testing.T) {
 	got, _ = m.GetSession(ctx, s.ID)
 	if got.State != SessionValidated {
 		t.Fatal("update lost")
+	}
+}
+
+func TestScanSummaryFutureSkewBoundary(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	mk := func(at time.Time) []byte {
+		b, _ := json.Marshal(map[string]any{"scanned_at": at.Format(time.RFC3339)})
+		return b
+	}
+	if err := CheckScanFresh(mk(now.Add(ScanClockSkew)), now, DefaultMaxScanAge); err != nil {
+		t.Fatalf("scan at skew boundary rejected: %v", err)
+	}
+	if err := CheckScanFresh(mk(now.Add(ScanClockSkew+time.Second)), now, DefaultMaxScanAge); !errors.Is(err, ErrPrecondition) || !strings.Contains(err.Error(), "future") {
+		t.Fatalf("scan beyond skew = %v, want future precondition error", err)
+	}
+	if _, err := ScanSummaryTime(mk(time.Now().UTC().Add(10 * time.Minute))); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("ScanSummaryTime future = %v, want precondition error", err)
+	}
+}
+
+func TestCheckScanFreshZeroNowUsesCurrentTime(t *testing.T) {
+	old := []byte(`{"scanned_at":"2000-01-01T00:00:00Z"}`)
+	if err := CheckScanFresh(old, time.Time{}, DefaultMaxScanAge); !errors.Is(err, ErrPrecondition) || !strings.Contains(err.Error(), "older") {
+		t.Fatalf("zero-now stale scan = %v, want older precondition error", err)
+	}
+	if err := CheckScanFresh(freshScanSummary(), time.Time{}, DefaultMaxScanAge); err != nil {
+		t.Fatalf("zero-now fresh scan rejected: %v", err)
 	}
 }

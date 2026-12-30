@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -297,7 +298,7 @@ func TestPublishFlowContract(t *testing.T) {
 		t.Fatalf("state = %v", sess["state"])
 	}
 	plan := body["pushPlan"].(map[string]any)
-	if plan["repo"] != "acme/weftplane/agent/flow-agent" || plan["versionTag"] != "v1.0.0" {
+	if plan["repo"] != "localhost:5000/acme/weftplane/agent/flow-agent" || plan["versionTag"] != "v1.0.0" {
 		t.Fatalf("pushPlan = %v", plan)
 	}
 	report := body["report"].(map[string]any)
@@ -405,6 +406,12 @@ func TestIdempotencyKeyReplay(t *testing.T) {
 	if !bytes.Equal(raw1, raw2) {
 		t.Fatalf("replay body differs:\n%s\n%s", raw1, raw2)
 	}
+
+	resp3, raw3 := e.do(t, http.MethodPost, "/v1/publish/sessions/"+sessID+"/commit", h, map[string]any{"policyPending": true})
+	if resp3.StatusCode != http.StatusConflict {
+		t.Fatalf("conflict commit: %d: %s", resp3.StatusCode, raw3)
+	}
+	wantProblem(t, raw3, 409, problemBase+"idempotency-conflict")
 }
 
 func TestQuota429WithRetryAfter(t *testing.T) {
@@ -784,6 +791,97 @@ func TestSessionVisibility(t *testing.T) {
 	}
 	_, raw = e.do(t, http.MethodDelete, "/v1/publish/sessions/"+sessID, e.as(store.RolePublisher, wsA), nil)
 	wantProblem(t, raw, 409, problemBase+"session-state")
+}
+
+func TestVersionDetailContract(t *testing.T) {
+	e := newEnv(t)
+	desc, md := e.fixture(t, wsA, "version-detail", "1.0.0", "contract")
+	sessID := e.createSession(t, wsA, "version-detail", "1.0.0", desc, []string{"stable"})
+	h := e.as(store.RolePublisher, wsA)
+	resp, raw := e.do(t, http.MethodPut, "/v1/publish/sessions/"+sessID+"/manifest", h, map[string]any{"manifestDigest": md})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest: %d: %s", resp.StatusCode, raw)
+	}
+	resp, raw = e.do(t, http.MethodPost, "/v1/publish/sessions/"+sessID+"/commit", h, map[string]any{})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("commit: %d: %s", resp.StatusCode, raw)
+	}
+	ver := jsonBody(t, raw)["version"].(map[string]any)
+	artID := ver["artifactId"].(string)
+	path := "/v1/artifacts/" + artID + "/versions/1.0.0"
+
+	resp, raw = e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("version detail: %d: %s", resp.StatusCode, raw)
+	}
+	detail := jsonBody(t, raw)
+	if detail["id"] != ver["id"] || detail["version"] != "1.0.0" || detail["digest"] != md {
+		t.Fatalf("detail = %s", raw)
+	}
+	for _, k := range []string{"manifestMediaType", "configDigest", "sizeBytes", "layerCount", "publishedBy", "publishedAt", "policyState"} {
+		if detail[k] == nil {
+			t.Fatalf("detail missing %s: %s", k, raw)
+		}
+	}
+	channels, ok := detail["channels"].([]any)
+	if !ok || len(channels) != 1 || channels[0] != "stable" {
+		t.Fatalf("channels = %v, want [stable]", detail["channels"])
+	}
+
+	resp, raw = e.do(t, http.MethodGet, "/v1/artifacts/"+artID+"/versions", e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("versions list: %d: %s", resp.StatusCode, raw)
+	}
+	if list := jsonBody(t, raw)["versions"].([]any); len(list) != 1 || !reflect.DeepEqual(list[0], any(detail)) {
+		t.Fatalf("detail %v != list entry %v", detail, list)
+	}
+
+	resp1, raw1 := e.do(t, http.MethodGet, "/v1/artifacts/"+artID+"/versions/9.9.9", e.as(store.RoleViewer, wsA), nil)
+	resp2, raw2 := e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsB), nil)
+	if resp1.StatusCode != http.StatusNotFound || resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("404 statuses %d/%d, want 404/404", resp1.StatusCode, resp2.StatusCode)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatalf("404 bodies differ:\n%s\n%s", raw1, raw2)
+	}
+	wantProblem(t, raw1, 404, problemBase+"not-found")
+
+	resp, raw = e.do(t, http.MethodPost, "/v1/admin/tombstones", e.as(store.RoleAdmin, wsA),
+		map[string]any{"artifactId": artID, "versionId": ver["id"], "reason": "security"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("tombstone: %d: %s", resp.StatusCode, raw)
+	}
+	resp, raw = e.do(t, http.MethodGet, "/v1/artifacts/"+artID+"/versions", e.as(store.RoleViewer, wsA), nil)
+	if resp.StatusCode != http.StatusOK || len(jsonBody(t, raw)["versions"].([]any)) != 0 {
+		t.Fatalf("tombstoned list: %d: %s", resp.StatusCode, raw)
+	}
+	resp, raw = e.do(t, http.MethodGet, path, e.as(store.RoleViewer, wsA), nil)
+	wantProblem(t, raw, 404, problemBase+"not-found")
+}
+
+func TestAdminWorkspaceUpsertContract(t *testing.T) {
+	e := newEnv(t)
+	const target = "33333333-3333-3333-3333-333333333333"
+	path := "/v1/admin/workspaces/" + target
+
+	adminOnly := e.as(store.RoleAdmin, wsA)
+	resp, raw := e.do(t, http.MethodPut, path, adminOnly, map[string]any{"name": "team-alpha"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("admin without service: %d: %s", resp.StatusCode, raw)
+	}
+	wantProblem(t, raw, 403, problemBase+"forbidden")
+
+	core := e.as(store.RoleAdmin, wsA)
+	core[hService] = "core"
+	resp, raw = e.do(t, http.MethodPut, path, core, map[string]any{"name": "team-alpha"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upsert: %d: %s", resp.StatusCode, raw)
+	}
+	body := jsonBody(t, raw)
+	if body["workspaceId"] != target || body["displayName"] != "team-alpha" ||
+		body["backendNs"] != "team-alpha" || body["backendKind"] != "distribution" {
+		t.Fatalf("upsert body = %s", raw)
+	}
 }
 
 func TestProblemContentTypeAlways(t *testing.T) {

@@ -11,6 +11,12 @@ image:
 
 imagePullSecrets: []
 
+serviceAccount:
+  create: true
+  # Defaults to the fullname when empty.
+  name: ""
+  annotations: {}
+
 # Container default is :9443 (design-registry.md §9); the T0 profile keeps
 # :8080 with TLS off — T0 runs without the platform CA (documented delta).
 # Rendered as the PORT env so the process and probes agree.
@@ -38,15 +44,25 @@ probes:
   livenessPath: /healthz
   readinessPath: /readyz
 
+# Backend health probe period (degraded-mode signal).
+probeInterval: 10s
+
 # --- Backend wiring (docs/design-registry.md §4, §6) ---
 # The server runs on in-memory seams until a backend and/or Postgres DSN is
 # configured here. Dev values follow the platform marking pattern:
 # dev only, not a secret.
 backend:
-  # memory | distribution (the T0 dev OCI registry is weftplane-oci:5000)
+  # memory | distribution | ghcr | harbor | ecr
   kind: memory
-  # Base URL of the distribution-compatible backend.
+  # Base URL of the distribution-compatible backend. distribution and ghcr
+  # have defaults; harbor requires it; ecr may omit it with SigV4 (derived
+  # from the token response proxyEndpoint) but requires it for pre-minted
+  # username/password tokens.
   url: ""
+  # Optional external host[:port] advertised in host-ful repository references
+  # (pushPlan.repo, resolve, pull-credentials); empty uses the backend's
+  # reported external host (for ECR, the token response proxyEndpoint).
+  externalHost: ""
   # dev only, not a secret — replaced by backend.existingSecret in prod
   username: ""
   # dev only, not a secret — replaced by backend.existingSecret in prod
@@ -54,6 +70,13 @@ backend:
   # Secret with keys backend-username / backend-password; when set it
   # overrides the inline dev values.
   existingSecret: ""
+  # ECR SigV4 token refresh settings (kind: ecr). When existingSecret is set
+  # it provides aws-access-key-id / aws-secret-access-key / optional
+  # aws-session-token; a pre-minted token may instead use username/password.
+  ecr:
+    region: ""
+    tokenEndpoint: ""
+    existingSecret: ""
 
 postgres:
   # Postgres DSN for the registry schema (migrations/001_registry_schema.sql
@@ -66,3 +89,102 @@ postgres:
   existingSecret: ""
   existingSecretKey: dsn
 
+# Verification hook configuration (docs/design-registry.md §6.1, §7.1).
+verification:
+  # Secret containing the trust anchors, mounted at
+  # /etc/weftplane/registry/verification-roots and read via
+  # REGISTRY_VERIFICATION_ROOTS. Keys: fulcio-root*.pem, rekor-pubkey*.pem,
+  # keyring*.pem, and optional identity (regexp).
+  existingSecret: ""
+  secretName: verification-roots
+  # Inline roots render the Secret above when existingSecret is empty.
+  fulcioRoot: ""
+  rekorPubKey: ""
+  keyring: ""
+  identity: ""
+  # Trivy scan hook endpoint (POST {repo, manifestDigest} → scan summary JSON).
+  # Unset trusts publisher-supplied .scan attachments as the scan source; a
+  # missing scanned_at defaults to ingestion time (now).
+  scannerURL: ""
+  maxScanAge: 168h
+  # Whole verification hooks (cosign/SBOM/provenance + scan refresh) that may
+  # run concurrently; shared with the re-scan sweep.
+  hookConcurrency: 4
+
+publish:
+  # Publish session TTL; expired sessions are rejected at commit and swept.
+  sessionTTL: 30m
+
+quotas:
+  publishesPerHour: 60
+  maxArtifactBytes: 268435456
+  maxLayerBytes: 33554432
+  maxLayers: 8
+  maxOpenSessions: 5
+
+jobs:
+  enabled: true
+  tickInterval: 1m
+  expiryInterval: 1h
+  retentionInterval: 24h
+  reconcileInterval: 1h
+  rescanInterval: 24h
+  auditInterval: 168h
+  rescanAge: 168h
+  scanBudget: 100
+
+networkPolicy:
+  enabled: true
+  # Default allowlist (§7.5): core, gate, and helm test pods may reach the
+  # Registry; egress permits DNS, Postgres, the OCI backend, scanner, and
+  # external registry TLS. The default Postgres peer matches the umbrella
+  # embedded datastore label (app.kubernetes.io/name: weftplane-postgres);
+  # override networkPolicy.egress for a differently labeled or cross-namespace
+  # Postgres. Bare podSelector peers only match pods in the release namespace;
+  # add namespaceSelector rules for cross-namespace core/gate/Postgres/OCI
+  # pods. Plain-HTTP scanners need an extra egress rule.
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: core
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gate
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: test
+      ports:
+        - protocol: TCP
+          port: http
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: weftplane-postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: weftplane-oci
+      ports:
+        - protocol: TCP
+          port: 5000
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443

@@ -304,6 +304,12 @@ func TestPGCurationPreconditions(t *testing.T) {
 	if err := s.SetPolicyState(ctx, v.ID, PolicyClear, "core"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TransitionCuration(ctx, app, v.ArtifactID, CurationVerified, "app", ""); !errors.Is(err, ErrPrecondition) {
+		t.Fatalf("verified with missing scan = %v, want ErrPrecondition", err)
+	}
 	if err := s.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignUntrusted, ProvenanceStatus: ProvenanceAbsent}); err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +322,19 @@ func TestPGCurationPreconditions(t *testing.T) {
 	if _, err := s.TransitionCuration(ctx, app, v.ArtifactID, CurationVerified, "app", ""); !errors.Is(err, ErrPrecondition) {
 		t.Fatalf("stale scan = %v, want ErrPrecondition", err)
 	}
-	if err := s.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: []byte(`{"scanned_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)}); err != nil {
+	freshScan := []byte(`{"scanned_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)
+	if err := s.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: freshScan}); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.UpsertVerification(ctx, &Verification{VersionID: v.ID, CosignStatus: CosignVerified, ProvenanceStatus: ProvenanceAbsent, ScanSummary: freshScan}); err != nil {
+		t.Fatal(err)
+	}
+	var scanRows int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM registry.scan_history`).Scan(&scanRows); err != nil {
+		t.Fatal(err)
+	}
+	if scanRows != 2 {
+		t.Fatalf("scan_history rows = %d, want 2 (stale + idempotent fresh)", scanRows)
 	}
 	if _, err := s.TransitionCuration(ctx, app, v.ArtifactID, CurationVerified, "app", ""); err != nil {
 		t.Fatalf("reviewed->verified: %v", err)

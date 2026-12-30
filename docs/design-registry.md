@@ -12,7 +12,7 @@ The Registry is Weftplane's system of record for **distributable AI artifacts**:
 2. **What exactly is in it?** — content-addressed OCI artifacts with Weftplane config media types (platform design §5.1), a structured descriptor per type, and a fully resolved referral graph (every internal reference pinned to a digest at publish time).
 3. **Can I trust it?** — recorded verification metadata (cosign signature, SPDX 2.3 SBOM, SLSA v1.0 provenance, Trivy scan summary) that Gate and the Operator consume at deploy time. The Registry **records** this metadata; it never **decides** policy — that is Gate's job, orchestrated by Core.
 
-Storage is delegated to **any OCI 1.1-compliant registry backend** (GHCR, Harbor, ECR, `distribution/distribution`, a JFrog Artifactory). Weftplane adds no blob store of its own. The catalog, curation, search, and governance metadata live in the `registry` schema of the platform Postgres, of which the Registry is the **single writer**.
+Storage is delegated to an OCI backend selected by configuration: adapters exist for `distribution/distribution`, GHCR, Harbor, and AWS ECR, plus an in-memory seam for tests/dev. Weftplane adds no blob store of its own. The catalog, curation, search, and governance metadata live in the `registry` schema of the platform Postgres, of which the Registry is the **single writer**.
 
 This document defines contracts **C2** (Registry REST API) and **C3** (OCI artifact spec) and specifies the search engine choice (§4.5).
 
@@ -73,21 +73,21 @@ This document defines contracts **C2** (Registry REST API) and **C3** (OCI artif
 The Registry process is a single Go service exposing:
 
 - **C2 REST API** (public contract, consumed by Core and `wftctl`) on the internal port `:9443` over ConnectRPC-compatible HTTP with mTLS (§7.5); a read-mostly surface (`search`, `detail`, `versions`, `verification`) is also exposed to `wftctl` via Core's edge auth — the Registry never authenticates end users directly, it trusts the workspace identity asserted by Core (or CLI bearer tokens minted by Core login).
-- **Backend adapter** (§3.3): thin OCI 1.1 client to the configured backend; the Registry *never proxies blob traffic through itself* — publishers and readers talk to the backend directly, using scoped credentials obtained through the adapter.
-- **Hooks**: cosign verifier, SBOM/provenance validators, and a Trivy scan job runner that write results into the `registry` schema.
+- **Backend adapter** (§3.2): thin OCI 1.1 client to the configured backend; the Registry *never proxies blob traffic through itself* — publishers and readers talk to the backend directly using backend/platform credentials. The adapter is used for manifest verification, tag pushes/reconciliation, signatures, and attachment discovery.
+- **Hooks**: cosign verifier, SBOM/provenance/scan attachment ingestion, and an optional Trivy scanner HTTP hook that write results into the `registry` schema. Verification runs synchronously post-commit (and on promotion/rescan) rather than in a separate worker fleet.
 
 ### 3.2 Backend abstraction
 
 | Concern | Approach |
 |---|---|
-| Interface | Go interface `OCIBackend` with `Push/Pull/BlobExists/ResolveTag/DeleteTag/RepoExists` and `Credentials(scope)` — exactly one implementation per backend, selected by config |
-| Supported backends (v1.0) | `distribution` (local/kind, T0/T1), GHCR, Harbor, AWS ECR — all OCI 1.1; conformance matrix in §8. `distribution` applies to T0/T1 (T2 is multi-cluster). |
+| Interface | Go interface `Backend` with `Ping`, `RepoExists`, `PushBlob`, `PushManifest`, `PushManifestBytes`, `Retag`, `PullManifest`, `PullBlob`, `BlobExists`, `ResolveTag`, `DeleteTag`, `FindSignature`; optional `AttachmentFinder` (`FindAttachments`) for SBOM/provenance/scan attachments, `ExternalHoster` (`ExternalHost`), and `HostEnsurer` (`EnsureExternalHost`) for backends whose external host is discovered lazily (ECR token refresh). Exactly one implementation per backend, selected by `REGISTRY_BACKEND_KIND`. |
+| Supported backends | `memory` (test/dev seam), `distribution` (local/kind T0/T1), GHCR (bearer-token challenge via the distribution adapter), Harbor (distribution traffic plus Harbor API v2.0 tag delete), and AWS ECR (distribution traffic plus SigV4 `GetAuthorizationToken` refresh, or a pre-minted token). Conformance matrix in §8. |
 | Repo creation | Repos are created implicitly on first push where the backend allows; on GHCR the repo maps to an org package — the adapter maps Weftplane naming (§3.4) to backend-native layout |
-| Credentials | Registry holds a **push-capable** credential (operator-configured secret) and mints **time-boxed, repo-path-scoped pull credentials** (exactly one repo path, TTL ≤ 15 min — never namespace- or registry-wide) for readers where the backend supports it (ECR token, Harbor robot); otherwise it instructs readers to use platform-managed pull secrets. Publish-session push credentials are session-scoped: pinned to the session's exact repo path, single-use, TTL ≤ 15 min — the only tag push is the Registry's own adapter push at commit (§6.1 step 9); where the backend's auth cannot prevent tag pushes, the Registry proxies the manifest PUT itself (§6.1 step 6). `/resolve` and `/pull-credentials` serve **catalog-visible content only** — uncataloged pushes are never resolvable. |
-| Tag immutability | Where supported (Harbor, ECR with immutable tags on, `distribution` ≥ 3.0) the adapter configures immutability rules on `weftplane/**` repos; where unsupported, immutability rests on the API-layer + DB constraint alone (§4.2) — documented per backend in the compatibility matrix |
-| GC | The Registry never deletes blobs; `DeleteTag` is used only by the tombstone/retention flow (§6.5) and only for channel tags, never version tags |
+| Credentials | Registry holds a backend credential (operator-configured secret) for adapter operations. Native scoped pull-credential minting is **not implemented**: `/pull-credentials` serves catalog-visible content only and returns `mode=platform-managed` with a 15-minute expiry hint for all backends; readers use platform-managed pull secrets. Publish push credentials are also platform-managed; the Registry does not mint session-scoped push credentials and does not proxy manifest PUTs. `/resolve` and `/pull-credentials` serve **catalog-visible content only** — uncataloged pushes are never resolvable. |
+| Tag immutability | Adapters do not configure backend-native immutability rules. Version-tag immutability rests on the API-layer checks + DB constraint (§4.2) and adapter re-push rejection; Harbor/ECR native immutability rules remain operator-configured where desired. |
+| GC | The Registry never deletes blobs; `DeleteTag` is channel-tag-only and implemented by the Harbor adapter (`distribution`/GHCR and ECR return `ErrUnsupported`). Automatic deletion of tombstoned versions' channel tags is not yet wired into the retention job (§6.5). |
 
-**Design rule B1:** the adapter is the *only* code that knows a backend's quirks. Adding a backend = one adapter + conformance-suite pass; no changes to contracts C2/C3.
+**Design rule B1:** the adapter is the *only* code that knows a backend's quirks. Adding a backend = one adapter + conformance-suite pass; no changes to contracts C2/C3. The optional `AttachmentFinder` interface keeps SBOM/provenance/scan discovery out of the core `Backend` contract.
 
 ### 3.3 OCI repo naming (C3)
 
@@ -173,7 +173,7 @@ CREATE TABLE sk.workspace_backends (          -- workspace -> backend namespace 
 );
 ```
 
-The Registry never *owns* workspaces — Core does (C1). This mirror is refreshed from Core's `workspace.created` / `workspace.updated` / `workspace.deleted` events plus an hourly full reconcile; a missing mapping blocks publish (fail closed).
+The Registry never *owns* workspaces — Core does (C1). The mirror is populated externally from Core's workspace lifecycle; event-driven sync and an hourly full reconcile are Core/deployment-side concerns and are not implemented by this repository. A missing mapping blocks publish (fail closed).
 
 ### 4.2 Catalog core
 
@@ -280,14 +280,14 @@ CREATE TABLE sk.verifications (               -- one row per version; Registry R
   version_id        uuid PRIMARY KEY REFERENCES sk.artifact_versions(id) ON DELETE CASCADE,
   cosign_status     text NOT NULL CHECK (cosign_status IN ('unsigned','verified','untrusted','error')),
   cosign_details    jsonb,                    -- signers, Fulcio issuer, rekor entry, checked_at
-  sbom_digest       text,                     -- SPDX 2.3 attestation/blob digest (agent/mcp required)
+  sbom_digest       text,                     -- SPDX/CycloneDX SBOM blob or attestation digest when supplied (Gate decides whether required)
   sbom_mt           text,
   provenance_digest text,                     -- SLSA v1.0 attestation digest, if publisher supplied
   provenance_status text NOT NULL DEFAULT 'absent'
                     CHECK (provenance_status IN ('verified','untrusted','invalid','absent')),
                     -- DSSE envelope signature + predicate type verified against bundled roots
                     -- BEFORE recording; builder-allowlist enforcement is Gate's
-  scan_summary      jsonb,                    -- Trivy: {critical:n, high:n, …, scanned_at, trivy_version}; findings/summaries redacted per design-lens §7.2 at write time — markers only
+  scan_summary      jsonb,                    -- normalized Trivy summary: {critical:n, high:n, medium:n, low:n, unknown:n, secrets:n, misconfigurations:n, scanned_at, trivy_version}; secrets/match fields redacted at write time
   verified_at       timestamptz NOT NULL DEFAULT now()
 );
 
@@ -341,13 +341,13 @@ CREATE TABLE sk.publish_sessions (            -- two-phase publish (validate -> 
   validation_report jsonb NOT NULL,           -- machine-readable: referrals, shape, size checks
   requested_by   text NOT NULL,
   created_at     timestamptz NOT NULL DEFAULT now(),
-  expires_at     timestamptz NOT NULL,        -- created_at + 30 min (TTL)
+  expires_at     timestamptz NOT NULL,        -- created_at + session TTL (default 30 min, configurable)
   committed_at   timestamptz
 );
 -- 'validated' is set only when: shape OK, referrals resolved, blobs pushed, quota OK.
 -- commit consumes a 'validated' session (single transition, guarded by state check) and
--- rejects sessions where expires_at < now() — an expired-but-unswept session (≤ 1 h
--- sweeper window) is not committable.
+-- rejects sessions where expires_at < now() — an expired-but-unswept session is not
+-- committable; the expiry sweeper marks stale validating/validated sessions expired.
 
 CREATE TABLE sk.publish_quotas (
   workspace_id   uuid PRIMARY KEY REFERENCES sk.workspace_backends(workspace_id),
@@ -378,7 +378,7 @@ CREATE TABLE sk.registry_audit (             -- append-only: INSERT/SELECT only 
 );
 ```
 
-Registry appends a weekly `registry_audit` head hash to the operator-configured append-only sink — the same sink as Core's hash chain — so a compromised DBA cannot rewrite audit history undetected.
+Registry computes a hash over all `registry_audit` rows in append order on the audit interval (default weekly) and logs the head hash (`RunAuditHead` / `REGISTRY_AUDIT_INTERVAL`). Shipping that hash to an external append-only sink is deployment-side and is not configured by this process or chart in this version.
 
 ### 4.5 Search indexes (SLO support)
 
@@ -448,7 +448,7 @@ Statuses: `resolved` | `missing` (no artifact/name) | `missing-version` | `diges
 
 ### 5.2 C2 — Registry REST API (OpenAPI 3.1)
 
-Conventions: RFC 9457 `application/problem+json` errors; opaque cursor pagination (`?limit=` ≤ 100, response `nextCursor` base64 of `(rank, id)`); `Idempotency-Key` honored on all POSTs; `X-Request-Id` propagated and written to `registry_audit`; all paths under `/v1`; timestamps RFC 3339; digests `sha256:<hex>`.
+Conventions: RFC 9457 `application/problem+json` errors; opaque cursor pagination (`?limit=` ≤ 100, response `nextCursor` base64 of `(rank, id)`); `Idempotency-Key` replay is honored on inline stage and commit POSTs (other POSTs do not replay); `X-Request-Id` propagated and written to `registry_audit`; all paths under `/v1`; timestamps RFC 3339; digests `sha256:<hex>`.
 
 **Auth:** the Registry never decodes end-user tokens — Core access JWTs carry only `sub, typ, sid, iat/exp` (no authz claims; bindings resolve server-side so stale tokens cannot bypass deny-by-default). Instead, every request carries **forwarded resolved context** as explicit request metadata: `actor_type`, `actor_id`, `workspace_id`, the caller's resolved role for the target scope, and `request_id`. Core brokers all user/CLI traffic and attaches it; Gate service calls (mTLS SPIFFE ids; Operator has no direct C2 access in v1.0 — §7.5) attach their resolved context the same way. Context-less requests are denied (401 `unauthenticated`); the role→operation matrix below keys off the forwarded resolved role, and the Registry re-checks visibility on **every** query path, never accepting a workspace parameter that contradicts the forwarded context. Trusted service identities (SPIFFE allowlist) pass the effective workspace explicitly — Core from orchestration context, Gate from the CR's `weftplane.io/workspace` label — validated against the identity allowlist, logged to `registry_audit` with the asserted workspace, and treated as platform-authoritative.
 
@@ -456,8 +456,8 @@ Conventions: RFC 9457 `application/problem+json` errors; opaque cursor paginatio
 |---|---|---|---|---|---|---|
 | viewer | ✅ | ✅ | — | — | — | — |
 | deployer | ✅ | ✅ | — | — | — | — |
-| publisher | ✅ | ✅ | ✅ | community→reviewed own | — | — |
-| approver | ✅ | ✅ | — | reviewed→verified→featured | ✅ | — |
+| publisher | ✅ | ✅ | ✅ | community→reviewed own; any→deprecated own | — | — |
+| approver | ✅ | ✅ | — | reviewed→verified | ✅ | — |
 | admin | ✅ | ✅ | ✅ | any | ✅ | ✅ |
 | auditor | ✅ | ✅ | — | — | — | — |
 
@@ -471,17 +471,19 @@ The `auditor` role is read-only (search/detail/verification; no publish/curation
 | 2 | `/v1/artifacts/{artifactId}` | GET | Detail: descriptor, README, versions summary, referrals, verification, curation, share grants (if admin) |
 | 3 | `/v1/artifacts/{artifactId}/versions` | GET | Paginated version list (incl. channels pointing at each) |
 | 4 | `/v1/artifacts/{artifactId}/versions/{version}/verification` | GET | Signature/SBOM/provenance/scan metadata (consumed by Gate, Operator, `wftctl inspect --verify`) |
-| 5 | `/v1/workspaces/{ws}/publish/sessions` | POST | **Phase 1 validate**: shape-validate descriptor, quota check, referral resolution, create session (`validating`); returns session + validation report + push plan (repo, tag, size limits) |
-| 6 | `/v1/publish/sessions/{id}/manifest` | PUT | Publisher reports blobs pushed + manifest digest; Registry fetches manifest from backend, verifies against declared spec and limits, sets session `validated` (or `failed` with report) |
-| 7 | `/v1/publish/sessions/{id}/commit` | POST | **Phase 2 commit**: Core calls after Gate policy passes; rejects sessions with `expires_at < now()` (§4.4); race-safe insert; marks `policy_state='pending'` when the policy pre-check was unavailable (§4.2); backend version/channel tag push; event emit; idempotent via `Idempotency-Key` |
+| 5 | `/v1/workspaces/{ws}/publish/sessions` | POST | **Phase 1 validate**: shape-validate descriptor, quota check, referral resolution, create session (`validating`); returns session + validation report + push plan (host-ful `repo`, tag, size limits) |
+| 5a | `/v1/workspaces/{ws}/publish/stage` | POST | **Inline stage**: strict JSON + EOF body (32 MiB cap); validate descriptor/quota/referrals and base64 layers; create the session before pushing config + layers + digest-only manifest (store failure leaves no backend blobs; push failure marks the session `failed`), then set `validated` (no version/channel tags); 409 `version-conflict` precheck when the version tag points elsewhere; quota caps return 429 `quota-exceeded`; supports `Idempotency-Key` replay (same key + byte-identical payload returns the stored 201 `{session,report}` without new session/usage/audit; different payload returns 409 `idempotency-conflict`); denials/failures audited |
+| 6 | `/v1/publish/sessions/{id}/manifest` | PUT | Publisher reports blobs pushed + manifest digest; Registry fetches manifest from backend, verifies against declared spec and limits (including agent `instructionsDigest` vs instructions blob), sets session `validated` (or `failed` with report) |
+| 7 | `/v1/publish/sessions/{id}/commit` | POST | **Phase 2 commit**: Core calls after Gate policy passes; rejects sessions with `expires_at < now()` (§4.4); race-safe insert; marks `policy_state='pending'` when the policy pre-check was unavailable (§4.2); backend version/channel tag push; synchronous post-commit verification hook; event emit; idempotent via `Idempotency-Key` |
 | 8 | `/v1/publish/sessions/{id}` | GET/DELETE | Session status / cancel |
-| 9 | `/v1/artifacts/{artifactId}/curation` | GET/POST | Get / transition curation status (transition graph §5.3); transitions to `verified`/`featured` return `422 policy-pending` while `policy_state='pending'` (§4.2) |
+| 9 | `/v1/artifacts/{artifactId}/curation` | GET/POST | Get / transition curation status (transition graph §5.2); transitions to `verified`/`featured` require cosign verified, `policy_state='clear'`, and a fresh scan; `policy_state='pending'` returns `422 policy-pending` (§4.2) |
 | 10 | `/v1/artifacts/{artifactId}/share` | GET/POST/DELETE | Share grants: create `{grantedTo, scope: read\|deploy, expiresAt}`, list, revoke |
-| 11 | `/v1/resolve` | GET | Resolve one ref → `{digest, repo, manifestMediaType}`; input `type,name` + (`version` \| `digest` \| `channel`); used by Operator/Gate/CLI at release-write time; respects visibility (deploy scope); responses carry `policy_state` (§4.2) |
-| 12 | `/v1/pull-credentials` | POST | Pull credential scoped to exactly one backend repo path, TTL ≤ 15 min (per §3.2), for CLI/Operator pull paths; serves catalog-visible content only (§3.2) |
+| 11 | `/v1/resolve` | GET | Resolve one ref → `{digest, repo, manifestMediaType}`; input `type,name` + (`version` \| `digest` \| `channel`); used by Operator/Gate/CLI at release-write time; respects visibility (deploy scope); responses carry `policy_state` (§4.2); degraded catalog-only mode skips lazy host discovery, so `repo` is host-less only when no external host was configured or previously learned (§6.6) |
+| 12 | `/v1/pull-credentials` | POST | Pull credential hint scoped to the resolved repository, TTL ≤ 15 min; all backends return `mode=platform-managed` (native minting not implemented); serves catalog-visible content only (§3.2) |
 | 13 | `/v1/workspaces/{ws}/quotas` | GET | Effective publish quotas + current usage |
 | 14 | `/v1/admin/tombstones` | POST | Create tombstone (artifact- or version-scoped); GET with `include_tombstones=true` for audit views |
 | 15 | `/v1/admin/policy-state` | POST | Set/clear `policy_state` on a version — Core service identity only (§7.5); clearance (retrospective pre-check) is audited |
+| 16 | `/metrics` | GET | Prometheus text exposition for registry metrics (§9) |
 
 Verbs not listed are not supported; unknown fields in request bodies are rejected (`400`, `weftplane.io/problems/strict-schema`) — the Registry is a contract endpoint, not lenient.
 
@@ -493,15 +495,16 @@ Verbs not listed are not supported; unknown fields in request bodies are rejecte
 | 403 | `forbidden` | insufficient role — evaluated BEFORE any existence/visibility evaluation and never dependent on artifact state (body MUST NOT reveal whether the artifact exists in another workspace — same response either way) |
 | 404 | `not-found` | invisible or absent; identical response for both (no existence oracle) |
 | 409 | `version-conflict` | commit hit existing `(artifact, version)` with a different digest (§4.2); body includes the existing digest |
+| 409 | `idempotency-conflict` | inline stage `Idempotency-Key` reused with a different request payload |
 | 410 | `tombstoned` | resolve/pull of tombstoned content, for callers satisfying the visibility predicate (§4.3); everyone else receives the byte-identical 404; includes reason + tombstoned_by |
 | 422 | `validation-failed` | shape/referral/limit failure; `detail` = validation report |
 | 422 | `policy-pending` | curation transition to `verified`/`featured` while `policy_state='pending'` (§4.2) |
-| 429 | `quota-exceeded` | publish quota/rate limit (§4.4); includes `Retry-After` header and the quota key hit |
+| 429 | `quota-exceeded` | publish quota/rate limit (§4.4), including workspace layer/artifact caps (`max_layers`, `max_layer_bytes`, `max_artifact_bytes`); includes `Retry-After` header and the quota key hit |
 | 503 | `backend-unavailable` | degraded mode (§3.7) |
 
-**Curation transition graph** (endpoint 9): `community→reviewed` (publisher, own workspace) · `reviewed→verified` (approver/admin; *preconditions*: `cosign_status=verified` — no signature, no verified badge; `policy_state='pending'` ⇒ 422 `policy-pending` (§4.2); a Trivy result younger than the policy max age (default 7 d) — the transition triggers a fresh scan and gates on its completion (§4.3)) · `verified→featured` (admin; same policy-freshness gate) · `any→deprecated` (admin or author) · deprecation is reversible via `verified` re-transition only with reviewer action. Every transition appends to `curation_history`.
+**Curation transition graph** (endpoint 9): `community→reviewed` (publisher, own workspace) · `reviewed→verified` (approver/admin; *preconditions*: `cosign_status=verified` — no signature, no verified badge; `policy_state='pending'` ⇒ 422 `policy-pending` (§4.2); a Trivy scan summary younger than `REGISTRY_SCAN_MAX_AGE` (default 7 d) — when `REGISTRY_SCANNER_URL` is configured, the transition triggers a fresh scan first and returns 422 `validation-failed` with a generic detail if it fails, then the store gate requires freshness; scans dated more than 5 minutes ahead of the Registry clock are rejected; without a scanner, the stored scan attachment/result must already be fresh, and publisher-supplied `.scan` attachments are trusted as the scan source — a missing `scanned_at` is normalized to ingestion time (`now`), so the freshness gate reflects when the attachment was ingested rather than when the scan actually ran) · `verified→featured` (admin; same policy-freshness gate) · `any→deprecated` (admin anywhere, or publisher in the artifact's own workspace) · deprecation is reversible via `verified` re-transition only with reviewer action. Role, ownership, and transition legality are checked before any scanner refresh runs. Every transition appends to `curation_history`.
 
-**Events (C11):** the Registry emits CloudEvents on the platform bus — `io.weftplane.artifact.published`, `.verification.updated`, `.curation.changed`, `.shared`, `.tombstoned` — envelope per the platform event contract; payload = artifact/version ids, digests, workspace, actor. Events are emitted *after* commit (at-least-once; consumers idempotent on `(artifact, version, event)`).
+**Events (C11):** the Registry emits CloudEvents on the platform bus — `io.weftplane.artifact.published`, `.verification.updated`, `.curation.changed`, `.shared`, `.tombstoned`, `.tag.reconciled` — envelope per the platform event contract; payload = artifact/version ids, digests, workspace, actor. Events are emitted *after* commit (at-least-once; consumers idempotent on `(artifact, version, event)`). In this repository's in-process implementation they are written to the server event log/handler seam rather than an external broker client.
 
 ## 6. Key flows
 
@@ -526,9 +529,9 @@ Verbs not listed are not supported; unknown fields in request bodies are rejecte
 10. commit DB rows, emit io.weftplane.artifact.published, 201 version resource
 ```
 
-Numbered: (1) `wftctl publish agent -f agent.yaml` builds descriptor + layers, computes digests, calls **Core** (never Gate directly — §3.7). (2) Core forwards to Registry *validate*; Registry shape-validates against §3.4, checks `publish_quotas`/`publish_usage`, resolves every referral within `(workspace, name, version)` and writes the report. (3) Registry returns a push plan: target repo `<backend-ns>/weftplane/<type>/<name>`, tag `v<version>`, layer limits. (4–5) Publisher pushes blobs **directly to the backend** with session-scoped push credentials pinned to the session's exact repo path (single-use, TTL ≤ 15 min); Registry never proxies blob traffic (§3.2). (6) Publisher reports the manifest digest; Registry fetches the manifest from the backend and reconciles it against the declared spec (digests, sizes, media types, layer count) — any divergence fails the session with a report. Where the backend's auth cannot prevent tag pushes, the Registry instead **proxies the manifest PUT** itself (sizes already capped ≤ 256 MiB) so no publisher-held credential can create a tag (§3.2, push leg only). (7–8) Core calls Gate for policy (signature requirements, license, scan thresholds per C5); a deny marks the session `failed` — the publisher receives the policy report, not an internal error. (9) On allow, Core commits: the session must not be expired — `expires_at < now()` rejects in addition to the state check; when Core's policy pre-check was unavailable, Core marks the version `policy_state='pending'` at commit; the INSERT is `ON CONFLICT DO NOTHING` + digest precheck (concurrent publish of the same `(name, version)` → exactly one wins, loser gets 409 `version-conflict`); the Registry's adapter — the only actor that pushes tags — pushes the version tag (immutable) and requested channel tags. (10) Catalog rows (artifact, version, labels, referrals, tags) and audit rows land in one transaction; the `published` event is emitted after commit. The OCI tag push happens *before* the DB commit so a tag never exists without a catalog row for longer than a retry window (crash between them → recovery job reconciles from the session record).
+Numbered: (1) `wftctl publish agent -f agent.yaml` builds descriptor + layers, computes digests, calls **Core** (never Gate directly — §3.7). (2) Core forwards to Registry *validate*; Registry shape-validates against §3.4, checks `publish_quotas`/`publish_usage`, resolves every referral within `(workspace, name, version)` and writes the report. (3) Registry returns a push plan: host-ful target repo `<backend-external-host>/<backend-ns>/weftplane/<type>/<name>` (adapter paths stay host-less), tag `v<version>`, layer limits. The external host comes from `REGISTRY_BACKEND_EXTERNAL_HOST` when configured, otherwise from the backend; backends that discover it lazily (ECR token refresh `proxyEndpoint`) are initialized before session/push-plan or stage responses, and a missing host fails with 503 `backend-unavailable`. (4–5) Publisher pushes blobs **directly to the backend** using platform-managed backend credentials; Registry never proxies blob traffic and does not mint session-scoped push credentials (§3.2). (6) Publisher reports the manifest digest; Registry fetches the manifest from the backend and reconciles it against the declared spec (digests, sizes, media types, layer count), also verifying an agent descriptor's `instructionsDigest` against the pulled instructions layer blob — any divergence fails the session with a report. Manifest PUT proxying is not implemented. **Inline alternative:** `POST /v1/workspaces/{ws}/publish/stage` accepts the descriptor and strict-base64 layers in one 32 MiB-cap strict-JSON (EOF-enforced) request, applies the same validation rules, checks allowed/unique/required layers and caps (workspace caps return 429 `quota-exceeded` with `quotaKey` and `Retry-After`), requires the agent `instructionsDigest` to match the decoded instructions layer, pushes config/layers and a digest-only manifest (layers ordered canonically: readme first, then instructions, license, evals, assets; annotations created/version/name/type/workspace), prechecks the version tag for 409 conflict, and leaves a `validated` session without pushing tags; commit then tags it normally. The session row is created before any backend push, so a store failure leaves no orphan blobs and a push failure marks the session `failed`; denials and failures are audited. With `Idempotency-Key`, the keyed response envelope is stored after success: a retry with a byte-identical payload replays the stored 201 `{session,report}` without creating another session or bumping usage/audit, while a different payload returns 409 `idempotency-conflict`. (7–8) Core calls Gate for policy (signature requirements, license, scan thresholds per C5); a deny marks the session `failed` — the publisher receives the policy report, not an internal error. (9) On allow, Core commits: the session must not be expired — `expires_at < now()` rejects in addition to the state check; when Core's policy pre-check was unavailable, Core marks the version `policy_state='pending'` at commit; the INSERT is `ON CONFLICT DO NOTHING` + digest precheck (concurrent publish of the same `(name, version)` → exactly one wins, loser gets 409 `version-conflict`); the Registry's adapter — the only actor that pushes tags — pushes the version tag (immutable) and requested channel tags. (10) Catalog rows (artifact, version, labels, referrals, tags) and audit rows land in one transaction; the `published` event is emitted after commit. The OCI tag push happens *before* the DB commit so a tag never exists without a catalog row for longer than a retry window (crash between them → reconciliation job repairs missing tags from the session record).
 
-Verification hooks run asynchronously *after* commit: cosign verify (bundle and/or keyless with bundled roots), SBOM presence check (agent/mcp), SLSA provenance verification — the DSSE envelope signature and predicate type are validated against bundled roots *before* recording, and results carry `verified|untrusted|invalid|absent`; builder-allowlist enforcement remains Gate's policy decision — Trivy scan job → rows in `verifications` + `verification.updated` event. A nightly budgeted re-scan sweep refreshes `verifications` for results older than N days, appending to `scan_history` (current row = latest) so Gate can enforce max-result-age policy against `scanned_at`; promotion to `verified`/`featured` triggers a fresh scan and gates on its completion (§5.3). Gate treats "not yet scanned" per its policy (fail-closed is Gate's call). Scan findings/summaries are redacted at **write time**: the shared redaction ruleset (design-lens §7.2, reused verbatim) is applied before any scan record is stored or served — stored and served scan records carry redaction markers only, never raw discovered secrets.
+Verification hooks run synchronously *after* commit in the commit request (and again on promotion/rescan), gated by `REGISTRY_HOOK_CONCURRENCY`; the semaphore wraps the entire verification hook (cosign, SBOM, provenance, and scan work for one version), and promotion scan refreshes share the same cap: cosign verification (sigstore bundle with configured roots/keyring, or legacy payload+signature against the keyring), SBOM attachment recording (SPDX/CycloneDX presence; Registry does not itself require SBOM for agent/mcp — Gate decides), SLSA provenance validation from `.att` attachments (DSSE/Sigstore-bundle signature and predicate type verified before recording; the provenance subject digest must match the artifact manifest digest; statuses `verified|untrusted|invalid|absent`), and scan ingestion from `.scan` attachments or a configured scanner HTTP hook. Scan summaries are normalized from Trivy `Results` and redacted at **write time** (sensitive keys/`match`, URL credentials, inline secrets, private keys, 256 KiB cap) before storage; findings/summaries carry redaction markers, never raw discovered secrets. Without `REGISTRY_SCANNER_URL`, publisher-supplied `.scan` attachments are trusted as the scan source and a missing `scanned_at` defaults to ingestion time (`now`), so the freshness gate reflects when the attachment was ingested, not when the scan actually ran; future `scanned_at` beyond the 5-minute clock skew is rejected. With a configured scanner, scanner output is normalized and redacted the same way. Governance metadata is recorded in `verifications` and a budgeted re-scan sweep refreshes missing or stale results (older than `REGISTRY_RESCAN_AGE`, budget `REGISTRY_SCAN_BUDGET`, per-target `ScanTimeout`, overall sweep timeout covering the budget) appending to `scan_history` (current row = latest); promotion to `verified`/`featured` refreshes the scan when a scanner is configured and gates on the store's freshness check. Gate treats "not yet scanned" per its policy (fail-closed is Gate's call).
 
 ### 6.2 S2 — Discover / inspect (`wftctl inspect --verify`)
 
@@ -544,7 +547,7 @@ Verification hooks run asynchronously *after* commit: cosign verify (bundle and/
    │  SBOM diff vs previous version (local spdx diff)                                  │
 ```
 
-`inspect --verify` is **client-side**: `wftctl` pulls blobs by digest from the backend (using time-boxed pull credentials obtained via Core → `/pull-credentials`), runs cosign locally against bundled Fulcio/Rekor roots (works offline/air-gapped — S6), and diffs the SBOM against the previously pinned version. The Registry's `verifications` row is advisory context; the local check is authoritative for the operator at that moment. Exit codes: 0 verified, 1 verification failed, 2 unsigned (with actionable message pointing at the artifact's verification endpoint).
+`inspect --verify` is **client-side**: `wftctl` pulls blobs by digest from the backend (using platform-managed pull credentials; `/pull-credentials` returns a platform-managed hint), runs cosign locally against bundled Fulcio/Rekor roots (works offline/air-gapped — S6), and diffs the SBOM against the previously pinned version. The Registry's `verifications` row is advisory context; the local check is authoritative for the operator at that moment. Exit codes: 0 verified, 1 verification failed, 2 unsigned (with actionable message pointing at the artifact's verification endpoint).
 
 ### 6.3 Share grant + cross-workspace pull
 
@@ -586,9 +589,9 @@ Exactly once, at CRD-write time. Runtime components (Operator, Gate, kagent) rea
 |---|---|---|
 | 1 | Admin (or automated security feed via Core) | `POST /v1/admin/tombstones {artifactId, versionId?, reason, detail}` — requires admin role; writes `tombstones` + `registry_audit`, emits `.tombstoned` |
 | 2 | Registry (immediate) | Version drops out of search/resolve; resolves return 410 with reason |
-| 3 | Retention job (nightly) | For tombstoned versions: delete **channel tags** pointing at them in the backend; *never* delete version tags or blobs (immutability; physical GC is the backend's own policy) |
-| 4 | Retention job | Sessions in `failed`/`expired` state older than 7 days are pruned; `publish_usage` windows older than 48 h pruned |
-| 5 | Reconciliation job (hourly) | Scan sessions stuck in `validating` past TTL → mark `expired`; scan committed sessions missing an OCI tag (crash window §6.1 step 9) → re-push tag or fail session with report |
+| 3 | Retention job (nightly) | **Not yet automated:** tombstoned versions' backend channel tags are not deleted by the retention job in this version. `DeleteTag` exists for channel tags only (Harbor implements it; `distribution`/GHCR and ECR return `ErrUnsupported`), and the Registry never deletes version tags or blobs (physical GC is the backend's policy). Operators can retag/delete backend channel tags manually. |
+| 4 | Retention job (nightly) | Failed/expired sessions older than 7 days are pruned; `publish_usage` windows older than 48 h are pruned |
+| 5 | Reconciliation job (hourly) | Marks `validating`/`validated` sessions past TTL `expired`; scans committed sessions (newest first) and repairs missing OCI version/channel tags from the session record (`io.weftplane.artifact.tag.reconciled`), logging tag drift rather than failing sessions |
 
 ### 6.6 Backend failover — degraded read-only catalog mode
 
@@ -596,13 +599,15 @@ Exactly once, at CRD-write time. Runtime components (Operator, Gate, kagent) rea
  Registry health probe: OCI backend Ping (HEAD /v2/) every 10 s
    ├─ up:    normal operation
    └─ down:  set degraded=true (atomic config flag)
-             ├─ read paths (search/detail/verify/resolve-metadata): served from Postgres,
+             ├─ read paths (search/detail/verify): served from Postgres,
              │   responses carry X-Weftplane-Degraded: catalog-only
-             ├─ resolve: returns catalog digest + repo WITHOUT live tag check,
-             │   header warns "digest not re-verified against backend"
+             ├─ resolve: serves catalog digest + repo without a live backend tag check;
+             │   skips lazy external-host discovery (ECR token refresh), so repo is
+             │   host-less only if no host was configured or learned before degrade;
+             │   response carries X-Weftplane-Degraded: catalog-only
              ├─ publish/commit/credentials: 503 problem+json backend-unavailable
-             └─ metrics: registry_degraded=1 fires alert (§9)
-   └─ up again: clear flag; reconciliation job verifies no tag drift occurred
+             └─ metrics: registry_degraded=1 (alerting rules are deployment-side)
+   └─ up again: clear flag; the hourly reconciliation job repairs missing tags and logs drift
 ```
 
 Gate and Operator treat the degraded header per *their* fail-closed policies (they may refuse deploys when metadata is stale — that is their decision, not the Registry's).
@@ -615,22 +620,21 @@ Least-privilege defaults throughout; this section is written to be auditable aga
 
 Registry-side (hook, records into `verifications` — Gate decides policy, D6):
 
-1. Locate signature: cosign **bundle** attached to the manifest as a **referrer artifact** (cosign tag convention `sha256-<digest>.sig` / `.bundle`; OCI referrers API where the backend supports it) — never a manifest layer, §3.5's allowlist excludes it — else keyless lookup in Rekor by `sha256:<manifest digest>`.
-2. **Bundle path**: verify the bundle's certificate chain against the *configured* roots; check the SAN against an allowlist if `verified` curation is requested; verify the transparency log inclusion proof; confirm the signed payload digest equals the manifest digest.
-3. **Keyless path**: same as (2) plus Fulcio chain to the bundled root CA and Rekor entry validity; identity match against the artifact's declared `authors` or the workspace's configured identity regex.
-4. **Key path** (self-hosted, air-gapped): verify against operator-supplied public key(s) — no network.
-5. Outcomes → `cosign_status`: `verified` (all checks pass) | `untrusted` (signature present but chain/identity/Rekor check fails — recorded, *not* silently dropped) | `unsigned` | `error` (infra failure; retried, never cached as `unsigned`).
+1. Locate signature material via the cosign attachment conventions: the legacy `<sha256>-<hex>.sig` tag (image manifest; every layer is an independent bundle candidate) and the cosign 3.x referrers index at `sha256-<hex>` (each child manifest's layers). There is no live Rekor-by-digest lookup; the Registry evaluates only attachments present in the backend. SBOM/provenance/scan attachments are discovered separately via `.sbom`/`.att`/`.scan` tags and the bare `sha256-<hex>` referrers index, classified by artifact type/media type and content.
+2. **Bundle path**: accept sigstore bundle media types v0.1–v0.3 with a DSSE envelope of the expected payload type. Verify the certificate chain to the configured Fulcio root pool (validated at the tlog entry's integrated time when present), check the signer SAN against the configured identity regexp when set, and require the signed payload to attest the manifest digest. When Rekor public keys are configured, require a valid inclusion proof/checkpoint from an entry whose canonicalized body binds this envelope's signature; with no Rekor keys configured the tlog gate is skipped.
+3. **Key path** (self-hosted, air-gapped): verify legacy payload+signature pairs (PAE over `simplesigning`) or a bundle carrying a public-key key hint against operator-supplied keyring public key(s) — no network.
+4. Outcomes → `cosign_status`: `verified` (all checks pass) | `untrusted` (signature material present but chain/identity/tlog/payload check fails — recorded, *not* silently dropped) | `unsigned` (no signature attachment found) | `error` (hook failure, discovery failure, or signature material present with no verification roots configured — recorded as error, never as `unsigned`).
 
-Missing/untrusted signatures are **recorded facts**, not rejections: the Registry never blocks a publish on signature (Gate/Core policy does, fail-closed). But *setting curation `verified` requires `cosign_status='verified'`* (§5.2) — the trust signal is coupled to promotion. Offline/air-gapped: verification uses bundled roots/keyring only; no Rekor network access in S6 mode (bundle path carries its own inclusion proof).
+Missing/untrusted signatures are **recorded facts**, not rejections: the Registry never blocks a publish on signature (Gate/Core policy does, fail-closed). But *setting curation `verified` requires `cosign_status='verified'`* (§5.2) — the trust signal is coupled to promotion. Offline/air-gapped: verification uses configured roots/keyring only; no network calls are made by the verifier. There is no automatic retry of `error` hooks in this version; the commit/promotion hook can be re-run by a new commit, promotion, or the rescan sweep (which refreshes scan summaries only).
 
 ### 7.2 DoS and resource limits
 
 | Vector | Control |
 |---|---|
-| Oversized bodies | Hard `Content-Length` caps per endpoint: descriptor 1 MiB, README 512 KiB, license 256 KiB, evals 4 MiB, assets 8 MiB; request bodies > cap rejected 413 *before* parse |
-| Layer bombs | ≤ 8 layers; per-layer ≤ 32 MiB and total ≤ 256 MiB enforced at validate AND re-checked against the fetched manifest (§6.1 step 6) — declared sizes that mismatch actual blobs fail the session |
+| Oversized bodies | Hard `Content-Length` caps per endpoint: descriptor 1 MiB, README 512 KiB, license 256 KiB, evals 4 MiB, assets 8 MiB, inline stage 32 MiB; request bodies > cap rejected 413 *before* parse |
+| Layer bombs | ≤ 8 layers; per-layer ≤ 32 MiB and total ≤ 256 MiB enforced at validate AND re-checked against the fetched manifest (§6.1 step 6) — declared sizes that mismatch actual blobs fail the session; workspace caps on inline stage / manifest attach return 429 `quota-exceeded` (`max_layers`, `max_layer_bytes`, `max_artifact_bytes`) |
 | Referral explosion | ≤ 100 referrals; resolution is a single indexed query set, N+1 prevented; report capped at 1 MiB |
-| Publish floods | Per-workspace quotas (§4.4): `publishes_per_hour`, `max_open_sessions` (default 5) — session creation over quota → 429 + `Retry-After`; sliding window in `publish_usage` |
+| Publish floods | Per-workspace quotas (§4.4): `publishes_per_hour`, `max_open_sessions` (default 5), plus layer/artifact caps — session creation or stage/manifest over quota → 429 + `Retry-After`; sliding window in `publish_usage` |
 | Search cost | `limit` ≤ 100; `q` ≤ 256 chars; FTS query planner pinned via statement timeout (250 ms) — slow queries return partial facets with `truncated: true` rather than saturating Postgres |
 | Session exhaust | `validating` sessions TTL 30 min; expiry sweeper hourly; per-workspace open-session cap counted in quota check |
 
@@ -654,9 +658,9 @@ Missing/untrusted signatures are **recorded facts**, not rejections: the Registr
 
 | Layer | Control |
 |---|---|
-| mTLS | All internal calls require client certs (SPIFFE ids); Registry validates `Core` and `Gate` identities for their respective endpoints — Operator has no direct C2 access in v1.0 (removed from the allowlist for least privilege; may be added in a future release if a need is proven) — and requires forwarded resolved context on every call (§5.2 — context-less requests denied); NetworkPolicy default-deny with allowlist `core→registry:9443`, `gate→registry:9443`, `registry→postgres:5432` |
-| DB role | `registry_rw`: CREATE/USAGE on schema `registry` only; no other schema; `registry_audit` additionally restricted (INSERT/SELECT — no UPDATE/DELETE); Registry appends a weekly `registry_audit` head hash to the operator-configured append-only sink (§4.4) |
-| Credentials | Backend push/pull credentials in K8s Secrets, referenced by config; never logged, never returned by C2 (only short-lived minted tokens, §3.2) |
+| Transport | Chart supports server TLS via `WEFTPLANE_TLS_CERT`/`WEFTPLANE_TLS_KEY`. Client-certificate (mTLS) validation and SPIFFE identity checks are expected at the mesh/ingress; this binary does not enforce client certs itself. Forwarded-context headers are trusted, so external traffic must be stripped/authenticated by the mesh. The chart's optional NetworkPolicy defaults to allowing ingress from core, gate, and Helm test pods on the service port and egress to DNS, Postgres (`app.kubernetes.io/name: weftplane-postgres`, the umbrella embedded datastore label; override `networkPolicy.egress` for a differently labeled or cross-namespace Postgres), the OCI backend, and HTTPS. Plain `podSelector` peers (core, gate, Helm test, Postgres, OCI backend) only match pods in the Registry's own namespace; cross-namespace deployments must add `namespaceSelector` rules (the default DNS rule already spans namespaces). |
+| DB role | `registry_rw`: CREATE/USAGE on schema `registry` only; no other schema; `registry_audit` additionally restricted (INSERT/SELECT — no UPDATE/DELETE); the process computes and logs the audit head hash on schedule (§4.4) but does not ship it to an external sink |
+| Credentials | Backend credentials in K8s Secrets, referenced by config; never logged, never returned by C2. Native short-lived token minting is not implemented; `/pull-credentials` returns `mode=platform-managed` (§3.2) |
 | Audit | Every state-changing C2 call writes `registry_audit` with `request_id`; joins to Core/Gate audit chains for the full publish decision trail |
 
 ### 7.6 Supply-chain guidance for publishers
@@ -665,54 +669,55 @@ Publishers SHOULD: sign with cosign keyless (Fulcio/Rekor) or bundle; attach SPD
 
 ## 8. Testing strategy
 
-| Suite | Covers | Detail |
+| Suite | Covers | Detail / status |
 |---|---|---|
-| **C2 contract tests** | REST API | Generated from the OpenAPI 3.1 doc: every endpoint × role × visibility state; RFC 9457 error shapes; cursor pagination edges (empty, last page, cursor tampering); `Idempotency-Key` replay of commit is a no-op |
-| **C3 conformance** | Artifact spec | Golden descriptors for all 4 types; manifest structure (media types, annotations, push order); referral-report fixtures (`resolved`, `missing`, `digest-mismatch`, `tombstoned`, `external`); tag syntax validation; negative cases (unknown media type, oversized layer, `..` in name, secret-ish descriptor keys) |
-| **OCI backend conformance matrix** | Adapters | Testmatrix run per backend (`distribution` via testcontainers, GHCR via a CI project, Harbor, ECR via LocalStack + one nightly real-account run): push/pull, tag-immutability config, credential minting, degraded-mode probe |
-| **Referral validation unit tests** | §5.1 | Resolution scoped to workspace (same-named artifact in other workspace → `missing`); digest-mismatch fails closed; report is deterministic and machine-parsed by `wftctl` goldens |
-| **Immutability race tests** | §4.2 | 50 goroutines committing the same `(name, version)` with different digests → exactly one 201, rest 409 `version-conflict`; DB constraint is the arbiter, not app-level check; OCI tag push ordering (crash between tag push and DB commit) covered by the reconciliation job test |
-| **Visibility scoping tests** | §4.5 | Cross-tenant leak attempts: ws B context searching/listing/resolving ws A artifacts (private, read-granted, deploy-granted, verified, tombstoned) — assert byte-identical 404s and no existence oracle; grant revoke immediate effect; context-less requests denied (§5.2) |
-| **Verification pipeline** | §4.3 | Fixture signatures (valid bundle, expired chain, wrong identity, no Rekor entry) → expected `cosign_status`; SBOM presence for agent/mcp; scan-summary ingestion idempotency |
-| **Quota/rate tests** | §4.4 | 429s include `Retry-After`; per-workspace isolation; open-session cap; sliding window correctness across hour boundary |
-| **Load test** | §9 SLO | Seed 10k artifacts / 40k versions / 5 labels each; k6 against `search` p95 < 250 ms (pass gate in CI nightly); catalog-only degraded mode read path under load |
-| **CLI golden tests** | C10 | `wftctl search/publish/inspect --verify/pull` output goldens incl. validation-report table rendering; exit codes 0/1/2 for verify |
+| **C2 contract tests** | REST API | Hand-written `tests/contract` suite plus `internal/registry` HTTP tests: role/forwarded-context matrix, byte-identical 404/403 behavior, RFC 9457 problem shapes, strict schema (including trailing-JSON rejection), cursor/limit edges, idempotent commit and inline-stage replay/conflict, inline-stage session-first/quota caps/external-host init, quotas/429, degraded mode, curation, sharing, tombstones, policy state, pull credentials. It is not generated from OpenAPI; `tests/conformance` includes an OpenAPI parse/drift guard. |
+| **C3 conformance** | Artifact spec | Implemented in `tests/conformance`: golden descriptors for all 4 types, manifest/rejection matrix, tag/naming/layer rules, referral-report goldens and violations, descriptor size cap, schema drift guard, OpenAPI parse test. |
+| **OCI backend conformance matrix** | Adapters | Shared matrix (`internal/oci/conformance_test.go`) runs in-memory on every `go test`, covering push/pull, tag resolution and version-tag immutability, signature lookup, and SBOM/provenance/scan attachment discovery. Fake-registry adapter tests (`internal/oci/adapters_test.go`) run on every `go test` against an in-process OCI registry: distribution, GHCR bearer challenge (asserting upload auth), Harbor tag delete, cross-host upload credential omission, and ECR SigV4 token refresh plus pre-minted token/error paths. Live tests are **opt-in via environment variables** — `REGISTRY_TEST_DISTRIBUTION`, GHCR (`REGISTRY_TEST_GHCR=1` + credentials/namespace), Harbor (`REGISTRY_TEST_HARBOR_URL`), ECR (`REGISTRY_TEST_ECR_URL` + SigV4 or pre-minted token), and LocalStack ECR (`REGISTRY_TEST_LOCALSTACK_ECR_URL`). There are no testcontainers fixtures or nightly CI real-account runs wired in this repository; native tag-immutability configuration and credential minting are not implemented and therefore not tested. |
+| **Helm chart validation** | Chart | CI runs `helm lint chart` and `helm template` scenarios (default, TLS, inline verification roots, backend/ECR secret wiring, `imagePullSecrets`, `service.type`, disabled NetworkPolicy, and identity-only roots failing rendering); no cluster install is performed in CI. |
+| **Referral validation unit tests** | §5.1 | Workspace-scoped resolution (same-named artifact in another workspace → `missing`), digest mismatch fail-closed, deterministic report covered by store tests and referral goldens in `tests/conformance`; CLI table goldens live in the CLI repository. |
+| **Immutability race tests** | §4.2 | Store tests cover concurrent same-`(name, version)` commits with single-winner conflict behavior (memory every run; Postgres when `REGISTRY_TEST_DSN` is set); HTTP tests cover 409 `version-conflict` digest body. Reconciliation queries are unit-tested in memory store; live crash-window repair is exercised through `Reconcile` unit tests, not a fault-injection cluster test. |
+| **Visibility scoping tests** | §4.5 | Cross-workspace leak attempts across search/list/resolve/detail with private, granted, verified, and tombstoned artifacts assert byte-identical 404s and no existence oracle; grant revoke immediate effect; context-less requests denied. Memory store runs standalone; Postgres visibility tests are env-gated. |
+| **Verification pipeline** | §4.3/§7.1 | `internal/verify` tests cover valid/invalid bundles, chains, identities, tlog binding, provenance, and root loading; `internal/registry` tests cover attachment ingestion, scanner normalization/redaction (including missing-`scanned_at` ingestion-time default), scan freshness gate on curation, `scan_history` idempotency, and metrics; `internal/store` tests cover zero-now and future-skew freshness checks. |
+| **Quota/rate tests** | §4.4 | 429 + `Retry-After` + `quotaKey`, per-workspace isolation, open-session cap, and quota counters are covered by contract/store tests; hour-boundary behavior is covered by the window-start logic tests (no time-travel load test). |
+| **Load test** | §9 SLO | Not present in this repository; the p95 < 250 ms @ ≤ 10k artifacts target remains an SLO to validate with an external k6/load harness. |
+| **CLI golden tests** | C10 | Owned by `weftplane-cli`, not this repository. |
 
-Test data is generated, never real-world artifacts; the conformance matrix runs against ephemeral backends in CI and against the nightly T2 topology for GHCR/ECR.
+Test data is generated, never real-world artifacts. Standalone `go test ./...` requires no cluster or external registry; live backend tests run only when their environment variables are set.
 
 ## 9. Deployment / operations
 
 | Aspect | Value |
 |---|---|
-| Image | `ghcr.io/weftplane/weftplane-registry:<v>`, multi-arch amd64/arm64, cosign-signed, SBOM-attached |
-| Chart | `weftplane-registry` Helm chart (OCI in GHCR); values: backend kind + secret refs, Postgres DSN (schema `registry`), quotas defaults, verification hook concurrency, TTLs |
-| Ports | `:9443` mTLS API (C2) (T0 dev profile: plain HTTP `:8080` via chart values — T0 runs without the platform CA; the listener port and TLS/mTLS are config-gated) |
+| Image | `ghcr.io/weftplane/weftplane-registry:<v>`, multi-arch amd64/arm64. The release workflow builds/pushes the image and chart; keyless image signing and SBOM attestation are not yet wired into that workflow. |
+| Chart | `weftplane-registry` Helm chart (OCI in GHCR); values cover backend kind (`memory`/`distribution`/`ghcr`/`harbor`/`ecr`) + secret refs + optional `backend.externalHost` (`REGISTRY_BACKEND_EXTERNAL_HOST`), Postgres DSN (schema `registry`), quotas, publish session TTL, verification roots/scanner/max scan age/hook concurrency, jobs, ServiceAccount, NetworkPolicy, probes, TLS, and `imagePullSecrets`/`service.type`. CI lints and template-renders the default and scenario values without a cluster. |
+| Ports | Default `:9443`; TLS is config-gated via `WEFTPLANE_TLS_CERT`/`WEFTPLANE_TLS_KEY` (T0 chart profile overrides `PORT` to `:8080` with TLS off; client-cert/mTLS validation is expected at the mesh/ingress). |
 | Topologies | T0: `distribution` sidecar + bundled Postgres; T1/T2: customer backend (GHCR/Harbor/ECR) + platform Postgres; S6 air-gap: local `distribution` mirror + bundled roots (§7.1) |
-| SLOs | Search p95 < 250 ms @ ≤ 10k artifacts; pull-path availability 99.95% (resolve + credentials — blob availability is the backend's SLO); catalog PITR RPO 15 min / RTO 1 h (platform design §11) |
-| Metrics | `registry_search_duration_seconds{outcome}`, `registry_publish_sessions{state}`, `registry_degraded`, `registry_quota_rejections_total`, `registry_verification_results_total{status}`; alerts: degraded > 5 min, commit failure rate > 1%, verification hook backlog > 100 |
-| Degraded mode | §6.6; runbook: check backend probe, fail over backend endpoint (chart value), reconcile tag drift post-recovery |
+| SLOs | Target: search p95 < 250 ms @ ≤ 10k artifacts; pull-path availability 99.95% (resolve + credentials — blob availability is the backend's SLO); catalog PITR RPO 15 min / RTO 1 h (platform design §11). No load-test harness is included in this repository. |
+| Metrics | `/metrics` exposes `registry_search_duration_seconds{outcome}` (histogram), `registry_publish_sessions{state}` (gauge), `registry_degraded` (gauge), `registry_quota_rejections_total{quota}` (counter), and `registry_verification_results_total{status}` (counter). Alert rules (e.g. degraded > 5 min, commit failure rate, hook backlog) are deployment-side and not shipped as chart PrometheusRule resources. |
+| Degraded mode | §6.6; runbook: check backend probe, fail over backend endpoint (chart value), inspect hourly reconciliation logs for tag drift/repair |
 | Backups | Postgres PITR per platform backup policy; `registry` schema is the sole state — backend blobs are *not* backed up by us (they are the customer's registry content; documented) |
-| Jobs | Expiry sweeper (hourly), retention job (nightly), reconciliation job (hourly), verification hook workers (K8s Jobs per scan, concurrency-capped), budgeted re-scan sweep (nightly), weekly `registry_audit` head-hash append to the operator sink |
-| Keys/roots | Fulcio root + Rekor pubkey (and any custom CA) shipped via chart secret `verification-roots`, rotatable; rotation re-runs verification hooks on `verified`-curated artifacts within 24 h |
+| Jobs | In-process scheduler (`REGISTRY_JOBS_ENABLED`, default on): expiry sweeper (hourly), retention prune (nightly: sessions > 7d, usage windows > 48h), reconciliation (hourly; expires stale sessions, repairs missing tags, logs drift), budgeted re-scan sweep (nightly; scanner HTTP hook), weekly audit head-hash calculation (logged). Each job runs in its own goroutine (one goroutine per job, so a sweep never overlaps itself) with its own timer and timeout, so the long rescan sweep cannot block expiry/retention/reconcile/audit; an in-flight job context is canceled on shutdown and `Server.Stop` waits for the scheduler and its goroutines to exit (bounded by a 5s fallback). Each sweep has a per-job timeout (default 5 min); the rescan sweep gives each target scan its own timeout (default 2 min) and an overall cap of `budget × 2 min + 5 min`, so one slow scan does not truncate the rest of the sweep. Verification/scanning hooks run synchronously on commit/promotion and in the rescan sweep, capped by `REGISTRY_HOOK_CONCURRENCY`; they are not separate K8s Jobs. |
+| Keys/roots | Fulcio root + Rekor pubkey + keyring PEMs and optional identity regexp are loaded at startup from `REGISTRY_VERIFICATION_ROOTS` (chart secret `verification-roots` rendered inline or supplied via `verification.existingSecret`). Rotation requires updating the Secret and restarting pods; verification is not automatically re-run on root rotation (the rescan sweep refreshes scan summaries only). With no trust anchors, signature material records `cosign_status=error`; provenance attachments with no keyring/roots record `untrusted` (structural/predicate errors record `invalid`). |
 
 ## 10. Risks
 
 | # | Risk | Impact | Mitigation |
 |---|---|---|---|
-| R1 | Backend quirks leak into contracts (tag immutability, repo-name rules differ) | Contract drift, adapter sprawl | B1 rule (§3.2): quirks confined to adapters; conformance matrix per backend gates release; unsupported features degrade explicitly (documented immutability gap) |
+| R1 | Backend quirks leak into contracts (tag immutability, repo-name rules differ) | Contract drift, adapter sprawl | B1 rule (§3.2): quirks confined to adapters; shared conformance plus fake-registry adapter tests run on every `go test`, while live backend tests are opt-in manual checks and do not gate release; unsupported features degrade explicitly (documented immutability gap) |
 | R2 | Postgres FTS hits the ~50k ceiling earlier than modeled | Search SLO breach | Statement timeout + partial facets (§7.2); `SearchIndex` seam keeps swap cheap; usage metric `registry_search_duration` alerts at p80 > 150 ms |
 | R3 | Two-phase publish orphaned sessions / partial pushes (publisher dies mid-flow) | Backend garbage, stuck artifacts | TTL + expiry sweeper + reconciliation job (§6.5); committed-session tag-drift repair; quota caps bound the garbage |
-| R4 | Verification hook backlog (Trivy on many large artifacts) | Stale verification metadata | Concurrency-capped K8s Jobs; `verified` curation requires *completed* cosign check plus a scan younger than the policy max age (§5.3); Gate policy decides how to treat "not yet scanned" |
-| R5 | Workspace mirror drift between Core and Registry | Publish blocks or misrouted visibility | Fail-closed on missing mapping (§4.1); mirror refresh event-driven (`workspace.created`/`workspace.updated`/`workspace.deleted`) + hourly full reconcile; Registry never creates workspaces |
+| R4 | Verification hook backlog (Trivy on many large artifacts) | Stale verification metadata | Synchronous hooks with `REGISTRY_HOOK_CONCURRENCY` cap and a budgeted nightly rescan sweep; `verified` curation requires completed cosign verification plus a fresh scan (§5.2); Gate policy decides how to treat "not yet scanned" |
+| R5 | Workspace mirror drift between Core and Registry | Publish blocks or misrouted visibility | Fail-closed on missing mapping (§4.1); mirror population is Core/deployment-side (event-driven sync/refresh is not implemented in this repository); Registry never creates workspaces |
 | R6 | Cross-repo dependency: the Gate policy API (C5) used by Core for publish orchestration | Integration slip | Registry's contract is policy-agnostic (Core sequences); the C5 contract is defined by the Gate component design (§11) |
-| R7 | Direct-to-backend pushes exceed Registry's view (out-of-band pushes to `weftplane/**` repos) | Catalog/backend divergence | Documented operator rule: `weftplane/` repo prefix is Registry-managed; reconciliation job detects uncataloged manifests and reports (v1.0: alert, not auto-adopt) |
+| R7 | Direct-to-backend pushes exceed Registry's view (out-of-band pushes to `weftplane/**` repos) | Catalog/backend divergence | Documented operator rule: `weftplane/` repo prefix is Registry-managed. The reconciliation job repairs missing tags for committed sessions and logs drift; detection/alerting of uncataloged manifests is not implemented in this repository. |
 
 ## 11. Open questions
 
 | # | Question |
 |---|---|
 | 1 | Should the Registry offer an optional *platform signing service* (signing on behalf of workspaces with per-workspace keys) in a future release? Publishers currently bring their own cosign setup. |
-| 2 | ECR adapter: tag immutability requires per-repo configuration via API — confirm the IAM policy surface, and whether `distribution` ≥ 3.0 tag immutability is generally available at implementation time. |
+| 2 | ECR adapter: native tag immutability is not configured by the adapter; operators may set immutable tags on ECR repositories. ECR has no tag-only delete API (BatchDeleteImage removes image and tags), so `DeleteTag` fails closed with `ErrUnsupported`; tombstone channel-tag cleanup is not automated here. |
 | 3 | Publish orchestration (§6.1 step 7) assumes Core can evaluate signature-requirement and scan-threshold policies; that policy surface is defined by the Gate component design ([design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md)) and must remain aligned with it. |
 | 4 | Search ranking blend weight (`ts_rank` vs `similarity`) — tune after load testing with realistic artifact names. |
 | 5 | Do prompts/skills need SBOM/provenance (agent/mcp require them per §4.3)? Assumed not required in v1.0. |

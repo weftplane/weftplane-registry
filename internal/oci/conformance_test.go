@@ -2,6 +2,7 @@ package oci
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"strconv"
@@ -188,6 +189,61 @@ func runConformance(t *testing.T, b Backend, namespace string) {
 	if !have[string(sig)] || !have[string(bundle)] {
 		t.Fatalf("FindSignature missing a candidate: %d bundles", len(both))
 	}
+
+	// SBOM, provenance, and scan attachments under the convention tags.
+	hexDigest := strings.TrimPrefix(manifestDigest, "sha256:")
+	statement := []byte(`{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"conf-agent","digest":{"sha256":"` + hexDigest + `"}}],"predicateType":"https://slsa.dev/provenance/v1","predicate":{}}`)
+	provEnv := []byte(`{"payloadType":"application/vnd.in-toto+json","payload":"` + base64.StdEncoding.EncodeToString(statement) + `","signatures":[{"sig":"AA=="}]}`)
+	attPayloads := map[string]struct {
+		suffix    string
+		mediaType string
+		content   []byte
+		wantKind  string
+	}{
+		"sbom":       {".sbom", "application/spdx+json", []byte(`{"spdxVersion":"SPDX-2.3","name":"conf-agent"}`), AttachmentSBOM},
+		"provenance": {".att", "application/vnd.in-toto+json", provEnv, AttachmentProvenance},
+		"scan":       {".scan", "application/vnd.weftplane.trivy-report.v1+json", []byte(`{"Results":[{"Target":"conf-agent","Vulnerabilities":[{"Severity":"HIGH"}]}]}`), AttachmentScan},
+	}
+	for name, att := range attPayloads {
+		blobDigest, err := b.PushBlob(ctx, repo, att.content)
+		if err != nil {
+			t.Fatalf("PushBlob %s: %v", name, err)
+		}
+		attMf := &spec.OCIManifest{
+			SchemaVersion: 2,
+			Config:        spec.OCIDescriptor{MediaType: "application/vnd.oci.empty.v1+json", Digest: emptyDigest, Size: int64(len(emptyConfig))},
+			Layers:        []spec.OCIDescriptor{{MediaType: att.mediaType, Digest: blobDigest, Size: int64(len(att.content))}},
+		}
+		if _, err := b.PushManifest(ctx, repo, "sha256-"+hexDigest+att.suffix, attMf); err != nil {
+			t.Fatalf("PushManifest %s attachment: %v", name, err)
+		}
+	}
+	finder, ok := b.(AttachmentFinder)
+	if !ok {
+		t.Fatal("backend does not implement AttachmentFinder")
+	}
+	atts, err := finder.FindAttachments(ctx, repo, manifestDigest)
+	if err != nil {
+		t.Fatalf("FindAttachments: %v", err)
+	}
+	gotKinds := map[string]Attachment{}
+	for _, a := range atts {
+		if a.Kind == AttachmentSBOM || a.Kind == AttachmentProvenance || a.Kind == AttachmentScan {
+			gotKinds[a.Kind] = a
+		}
+	}
+	for name, att := range attPayloads {
+		a, ok := gotKinds[att.wantKind]
+		if !ok {
+			t.Fatalf("FindAttachments missing %s attachment (got %d)", name, len(atts))
+		}
+		if string(a.Content) != string(att.content) {
+			t.Fatalf("%s attachment content mismatch", name)
+		}
+		if a.Digest != spec.SHA256Hex(att.content) {
+			t.Fatalf("%s attachment digest = %s", name, a.Digest)
+		}
+	}
 }
 
 func mustMarshal(t *testing.T, v any) []byte {
@@ -213,6 +269,100 @@ func TestDistributionConformance(t *testing.T) {
 		t.Skip("REGISTRY_TEST_DISTRIBUTION not set; skipping live conformance")
 	}
 	runConformance(t, NewDistribution(base, "", ""), "acme-corp")
+}
+
+// TestGHCRConformance runs the live GHCR matrix when REGISTRY_TEST_GHCR=1.
+// Required: REGISTRY_TEST_GHCR_USERNAME, REGISTRY_TEST_GHCR_PASSWORD,
+// REGISTRY_TEST_GHCR_NAMESPACE (lowercase); optional REGISTRY_TEST_GHCR_URL.
+func TestGHCRConformance(t *testing.T) {
+	if os.Getenv("REGISTRY_TEST_GHCR") != "1" {
+		t.Skip("REGISTRY_TEST_GHCR not set; skipping live GHCR conformance")
+	}
+	base := os.Getenv("REGISTRY_TEST_GHCR_URL")
+	ns := os.Getenv("REGISTRY_TEST_GHCR_NAMESPACE")
+	user := os.Getenv("REGISTRY_TEST_GHCR_USERNAME")
+	pass := os.Getenv("REGISTRY_TEST_GHCR_PASSWORD")
+	if ns == "" {
+		t.Fatal("REGISTRY_TEST_GHCR_NAMESPACE is required")
+	}
+	runConformance(t, NewGHCR(base, user, pass), ns)
+}
+
+// TestHarborConformance runs the live Harbor matrix when
+// REGISTRY_TEST_HARBOR_URL is set. REGISTRY_TEST_HARBOR_NAMESPACE must name
+// an existing Harbor project; optional USERNAME/PASSWORD.
+func TestHarborConformance(t *testing.T) {
+	base := os.Getenv("REGISTRY_TEST_HARBOR_URL")
+	if base == "" {
+		t.Skip("REGISTRY_TEST_HARBOR_URL not set; skipping live Harbor conformance")
+	}
+	ns := os.Getenv("REGISTRY_TEST_HARBOR_NAMESPACE")
+	if ns == "" {
+		t.Fatal("REGISTRY_TEST_HARBOR_NAMESPACE is required")
+	}
+	runConformance(t, NewHarbor(base, os.Getenv("REGISTRY_TEST_HARBOR_USERNAME"), os.Getenv("REGISTRY_TEST_HARBOR_PASSWORD")), ns)
+}
+
+// TestECRConformance runs the live ECR matrix when REGISTRY_TEST_ECR_URL is
+// set. Requires REGISTRY_TEST_ECR_REGION, REGISTRY_TEST_ECR_NAMESPACE, and
+// either SigV4 credentials (ACCESS_KEY_ID/SECRET_ACCESS_KEY) or a pre-minted
+// USERNAME/PASSWORD token.
+func TestECRConformance(t *testing.T) {
+	base := os.Getenv("REGISTRY_TEST_ECR_URL")
+	if base == "" {
+		t.Skip("REGISTRY_TEST_ECR_URL not set; skipping live ECR conformance")
+	}
+	ns := os.Getenv("REGISTRY_TEST_ECR_NAMESPACE")
+	if ns == "" {
+		t.Fatal("REGISTRY_TEST_ECR_NAMESPACE is required")
+	}
+	var b *ECR
+	access := os.Getenv("REGISTRY_TEST_ECR_ACCESS_KEY_ID")
+	secret := os.Getenv("REGISTRY_TEST_ECR_SECRET_ACCESS_KEY")
+	if access != "" || secret != "" {
+		region := os.Getenv("REGISTRY_TEST_ECR_REGION")
+		if region == "" {
+			t.Fatal("REGISTRY_TEST_ECR_REGION is required with SigV4 credentials")
+		}
+		b = NewECR(base, region, access, secret, os.Getenv("REGISTRY_TEST_ECR_SESSION_TOKEN"))
+	} else {
+		b = NewECRWithToken(base, os.Getenv("REGISTRY_TEST_ECR_USERNAME"), os.Getenv("REGISTRY_TEST_ECR_PASSWORD"))
+	}
+	runConformance(t, b, ns)
+}
+
+// TestLocalStackECRConformance runs the ECR adapter against LocalStack when
+// REGISTRY_TEST_LOCALSTACK_ECR_URL is set (defaults: region us-east-1,
+// test/test credentials, token endpoint REGISTRY_TEST_LOCALSTACK_ECR_TOKEN_ENDPOINT
+// or http://localhost:4566/).
+func TestLocalStackECRConformance(t *testing.T) {
+	base := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_URL")
+	if base == "" {
+		t.Skip("REGISTRY_TEST_LOCALSTACK_ECR_URL not set; skipping LocalStack ECR conformance")
+	}
+	ns := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_NAMESPACE")
+	if ns == "" {
+		ns = "acme-corp"
+	}
+	region := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_REGION")
+	if region == "" {
+		region = "us-east-1"
+	}
+	access := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_ACCESS_KEY_ID")
+	if access == "" {
+		access = "test"
+	}
+	secret := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_SECRET_ACCESS_KEY")
+	if secret == "" {
+		secret = "test"
+	}
+	b := NewECR(base, region, access, secret, "")
+	if ep := os.Getenv("REGISTRY_TEST_LOCALSTACK_ECR_TOKEN_ENDPOINT"); ep != "" {
+		b.TokenEndpoint = ep
+	} else {
+		b.TokenEndpoint = "http://localhost:4566/"
+	}
+	runConformance(t, b, ns)
 }
 
 func TestRepoPathTraversalRejected(t *testing.T) {

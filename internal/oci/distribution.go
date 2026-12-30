@@ -323,6 +323,20 @@ func (d *Distribution) PushBlob(ctx context.Context, repo string, content []byte
 	}
 	put.Header.Set("Content-Type", "application/octet-stream")
 	put.Header.Set("Content-Length", fmt.Sprintf("%d", len(content)))
+	// Only same-host HTTPS uploads keep registry auth; a cross-host or
+	// plain-HTTP downgrade Location must never receive the registry credential.
+	if strings.EqualFold(base.Scheme, "https") && strings.EqualFold(uploadURL.Scheme, "https") &&
+		strings.EqualFold(uploadURL.Host, base.Host) {
+		d.mu.Lock()
+		tok, haveTok := d.tokens[repoScope(repo, "push,pull")]
+		d.mu.Unlock()
+		switch {
+		case haveTok:
+			put.Header.Set("Authorization", "Bearer "+tok)
+		case d.Username != "" && d.Password != "":
+			put.SetBasicAuth(d.Username, d.Password)
+		}
+	}
 	putResp, err := d.Client.Do(put)
 	if err != nil {
 		return "", err
@@ -472,8 +486,8 @@ func (d *Distribution) ResolveTag(ctx context.Context, repo, tag string) (string
 }
 
 // DeleteTag is unsupported on `distribution` (its API deletes manifests,
-// not tags) — a documented quirk in the compatibility matrix; Harbor/ECR
-// adapters implement it for the retention job.
+// not tags) — a documented quirk in the compatibility matrix; Harbor
+// implements tag deletion via its API, ECR fails closed with ErrUnsupported.
 func (d *Distribution) DeleteTag(_ context.Context, _, _ string) error {
 	return ErrUnsupported
 }
@@ -514,8 +528,13 @@ func (d *Distribution) attachmentLayers(ctx context.Context, repo, tag string) (
 		return nil, err
 	}
 	var probe struct {
-		Manifests []spec.OCIDescriptor `json:"manifests"`
-		Layers    []spec.OCIDescriptor `json:"layers"`
+		Manifests []struct {
+			MediaType    string `json:"mediaType"`
+			Digest       string `json:"digest"`
+			Size         int64  `json:"size"`
+			ArtifactType string `json:"artifactType"`
+		} `json:"manifests"`
+		Layers []spec.OCIDescriptor `json:"layers"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return nil, err
@@ -523,7 +542,20 @@ func (d *Distribution) attachmentLayers(ctx context.Context, repo, tag string) (
 	layerRefs := probe.Layers
 	if len(probe.Manifests) > 0 {
 		layerRefs = nil
+		seen := map[string]bool{}
 		for _, child := range probe.Manifests {
+			if len(seen) >= maxAttachmentReferrers {
+				break
+			}
+			if child.Digest == "" || seen[child.Digest] {
+				continue
+			}
+			seen[child.Digest] = true
+			// The bare sha256-<hex> index also carries SBOM/provenance/scan
+			// referrers; only signature artifacts are candidates here.
+			if attachmentKind(child.ArtifactType) != "" {
+				continue
+			}
 			cmf, _, err := d.PullManifest(ctx, repo, child.Digest)
 			if errors.Is(err, ErrNotFound) {
 				continue
@@ -532,10 +564,16 @@ func (d *Distribution) attachmentLayers(ctx context.Context, repo, tag string) (
 				return nil, err
 			}
 			layerRefs = append(layerRefs, cmf.Layers...)
+			if len(layerRefs) > maxAttachmentReferrers {
+				layerRefs = layerRefs[:maxAttachmentReferrers]
+			}
 		}
 	}
 	var out [][]byte
 	for _, l := range layerRefs {
+		if len(out) >= maxAttachmentReferrers {
+			break
+		}
 		b, err := d.PullBlob(ctx, repo, l.Digest)
 		if errors.Is(err, ErrNotFound) {
 			continue
@@ -548,15 +586,194 @@ func (d *Distribution) attachmentLayers(ctx context.Context, repo, tag string) (
 	return out, nil
 }
 
+// repoScope builds the bearer token scope string.
 func repoScope(repo, actions string) string {
 	return "repository:" + repo + ":" + actions
 }
 
-var sigTagRe = regexp.MustCompile(`^sha256-[0-9a-f]{64}(\.sig)?$`)
+// FindAttachments discovers SBOM, provenance, and scan attachments by
+// convention: sha256-<hex>.sbom, sha256-<hex>.att, sha256-<hex>.scan, and
+// the referrers index at sha256-<hex> (child manifests carrying artifactType
+// or inline layers classified by payload media type/content).
+func (d *Distribution) FindAttachments(ctx context.Context, repo, manifestDigest string) ([]Attachment, error) {
+	if !strings.HasPrefix(manifestDigest, "sha256:") {
+		return nil, errors.New("manifest digest must be sha256")
+	}
+	hexDigest := strings.TrimPrefix(manifestDigest, "sha256:")
+	var out []Attachment
+	walk := &attachmentWalk{visited: map[string]bool{}}
+	for _, spec := range []struct{ suffix, hint string }{
+		{".sbom", AttachmentSBOM},
+		{".att", AttachmentProvenance},
+		{".scan", AttachmentScan},
+		{"", ""},
+	} {
+		if walk.total >= maxAttachmentReferrers {
+			break
+		}
+		got, err := d.collectAttachments(ctx, repo, "sha256-"+hexDigest+spec.suffix, spec.hint, 0, walk)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, got...)
+	}
+	return out, nil
+}
 
-// isSignatureTag reports whether a tag is a cosign attachment tag — the
-// legacy sha256-<hex>.sig and the cosign 3.x referrers tag sha256-<hex>.
-// These are pushed by publishers directly against the backend, not via the
-// Registry's adapter, so they bypass C3 tag rules (a version tag is always
-// v-prefixed and can never collide with this shape).
+func (d *Distribution) collectAttachments(ctx context.Context, repo, ref, hint string, depth int, walk *attachmentWalk) ([]Attachment, error) {
+	if depth >= maxAttachmentReferrerDepth || walk.total >= maxAttachmentReferrers || walk.visited[ref] {
+		return nil, nil
+	}
+	walk.visited[ref] = true
+	walk.total++
+	raw, _, digest, err := d.pullRaw(ctx, repo, ref)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if digest != "" && digest != ref {
+		if walk.visited[digest] {
+			return nil, nil
+		}
+		walk.visited[digest] = true
+	}
+	var probe struct {
+		ArtifactType string             `json:"artifactType"`
+		Config       spec.OCIDescriptor `json:"config"`
+		Manifests    []struct {
+			MediaType    string `json:"mediaType"`
+			Digest       string `json:"digest"`
+			ArtifactType string `json:"artifactType"`
+		} `json:"manifests"`
+		Layers []spec.OCIDescriptor `json:"layers"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, err
+	}
+	if len(probe.Manifests) > 0 {
+		var out []Attachment
+		for _, child := range probe.Manifests {
+			if walk.total >= maxAttachmentReferrers {
+				break
+			}
+			if child.Digest == "" || walk.visited[child.Digest] {
+				continue
+			}
+			childHint := hint
+			if k := attachmentKind(child.ArtifactType + " " + child.MediaType); k != "" {
+				childHint = k
+			}
+			got, err := d.collectAttachments(ctx, repo, child.Digest, childHint, depth+1, walk)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, got...)
+		}
+		return out, nil
+	}
+	var out []Attachment
+	for _, l := range probe.Layers {
+		if walk.total >= maxAttachmentReferrers {
+			break
+		}
+		b, err := d.PullBlob(ctx, repo, l.Digest)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		walk.total++
+		kind := classifyAttachmentContent(b)
+		if kind == "" {
+			kind = hint
+		}
+		if kind == "" {
+			kind = attachmentKind(probe.ArtifactType + " " + probe.Config.MediaType + " " + l.MediaType)
+		}
+		if kind == "" {
+			continue
+		}
+		digest := l.Digest
+		if digest == "" {
+			digest = spec.SHA256Hex(b)
+		}
+		out = append(out, Attachment{Kind: kind, Digest: digest, MediaType: l.MediaType, Content: b})
+	}
+	return out, nil
+}
+
+func attachmentKind(hint string) string {
+	h := strings.ToLower(hint)
+	switch {
+	case strings.Contains(h, "sigstore") || strings.Contains(h, "simplesigning"):
+		return ""
+	case strings.Contains(h, "spdx") || strings.Contains(h, "cyclonedx") || strings.Contains(h, "sbom"):
+		return AttachmentSBOM
+	case strings.Contains(h, "in-toto") || strings.Contains(h, "slsa") || strings.Contains(h, "provenance") || strings.Contains(h, "attestation"):
+		return AttachmentProvenance
+	case strings.Contains(h, "trivy") || strings.Contains(h, "scan"):
+		return AttachmentScan
+	}
+	return ""
+}
+
+func classifyAttachmentContent(b []byte) string {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var probe struct {
+		PayloadType  string `json:"payloadType"`
+		DSSEEnvelope *struct {
+			PayloadType string `json:"payloadType"`
+		} `json:"dsseEnvelope"`
+		SPDXVersion   string          `json:"spdxVersion"`
+		BomFormat     string          `json:"bomFormat"`
+		PredicateType string          `json:"predicateType"`
+		ArtifactName  string          `json:"ArtifactName"`
+		Results       json.RawMessage `json:"Results"`
+		ScannedAt     string          `json:"scanned_at"`
+	}
+	if json.Unmarshal(trimmed, &probe) != nil {
+		return ""
+	}
+	pt := probe.PayloadType
+	if probe.DSSEEnvelope != nil && probe.DSSEEnvelope.PayloadType != "" {
+		pt = probe.DSSEEnvelope.PayloadType
+	}
+	if pt != "" {
+		lp := strings.ToLower(pt)
+		if strings.Contains(lp, "simplesigning") || strings.Contains(lp, "simple signing") {
+			return ""
+		}
+		if strings.Contains(lp, "in-toto") {
+			return AttachmentProvenance
+		}
+	}
+	if strings.Contains(probe.PredicateType, "slsa") {
+		return AttachmentProvenance
+	}
+	if probe.SPDXVersion != "" || probe.BomFormat != "" {
+		return AttachmentSBOM
+	}
+	if probe.ArtifactName != "" || len(probe.Results) > 0 || probe.ScannedAt != "" {
+		return AttachmentScan
+	}
+	return ""
+}
+
+var sigTagRe = regexp.MustCompile(`^sha256-[0-9a-f]{64}(\.(sig|sbom|att|scan))?$`)
+
+// isSignatureTag reports whether a tag is a backend attachment tag — the
+// legacy sha256-<hex>.sig, the cosign 3.x referrers tag sha256-<hex>, and
+// the SBOM/provenance/scan convention tags. These are pushed by publishers
+// or hook workers directly against the backend, not via the Registry's
+// adapter, so they bypass C3 tag rules (a version tag is always v-prefixed
+// and can never collide with this shape).
 func isSignatureTag(tag string) bool { return sigTagRe.MatchString(tag) }

@@ -19,3 +19,19 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{- define "weftplane-registry.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "weftplane-registry.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end }}
+
+{{- define "weftplane-registry.verificationRootsSecret" -}}
+{{- if .Values.verification.existingSecret -}}
+{{- .Values.verification.existingSecret -}}
+{{- else if or .Values.verification.fulcioRoot .Values.verification.rekorPubKey .Values.verification.keyring .Values.verification.identity -}}
+{{- .Values.verification.secretName | default "verification-roots" -}}
+{{- end -}}
+{{- end }}

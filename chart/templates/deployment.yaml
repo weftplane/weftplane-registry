@@ -1,3 +1,4 @@
+{{- $rootsSecret := include "weftplane-registry.verificationRootsSecret" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,7 +15,12 @@ spec:
       labels:
         {{- include "weftplane-registry.selectorLabels" . | nindent 8 }}
     spec:
-      automountServiceAccountToken: false # skeleton makes zero API calls
+      automountServiceAccountToken: false # registry makes zero Kubernetes API calls
+      serviceAccountName: {{ include "weftplane-registry.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext: # pod-level hardening; matches distroless nonroot UID/GID
         runAsNonRoot: true
         runAsUser: 65532
@@ -25,20 +31,20 @@ spec:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- with .Values.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
           env:
             # Container defaults to :9443; the T0 profile pins :8080 here so
             # the process, probes, and Service agree.
             - name: PORT
-              value: {{ .Values.containerPort | quote }}
+              value: {{ .Values.containerPort | int64 | quote }}
             - name: REGISTRY_BACKEND_KIND
               value: {{ .Values.backend.kind | quote }}
             {{- if .Values.backend.url }}
             - name: REGISTRY_BACKEND_URL
               value: {{ .Values.backend.url | quote }}
+            {{- end }}
+            {{- if .Values.backend.externalHost }}
+            - name: REGISTRY_BACKEND_EXTERNAL_HOST
+              value: {{ .Values.backend.externalHost | quote }}
             {{- end }}
             {{- if .Values.backend.existingSecret }}
             - name: REGISTRY_BACKEND_USERNAME
@@ -59,6 +65,34 @@ spec:
             {{- if .Values.backend.password }}
             - name: REGISTRY_BACKEND_PASSWORD
               value: {{ .Values.backend.password | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq .Values.backend.kind "ecr" }}
+            {{- if .Values.backend.ecr.existingSecret }}
+            - name: REGISTRY_AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.ecr.existingSecret | quote }}
+                  key: aws-access-key-id
+            - name: REGISTRY_AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.ecr.existingSecret | quote }}
+                  key: aws-secret-access-key
+            - name: REGISTRY_AWS_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.backend.ecr.existingSecret | quote }}
+                  key: aws-session-token
+                  optional: true
+            {{- end }}
+            {{- if .Values.backend.ecr.region }}
+            - name: REGISTRY_ECR_REGION
+              value: {{ .Values.backend.ecr.region | quote }}
+            {{- end }}
+            {{- if .Values.backend.ecr.tokenEndpoint }}
+            - name: REGISTRY_ECR_TOKEN_ENDPOINT
+              value: {{ .Values.backend.ecr.tokenEndpoint | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.postgres.existingSecret }}
@@ -83,9 +117,63 @@ spec:
                   name: {{ .Values.tls.secretRef | quote }}
                   key: tls-key
             {{- end }}
+            - name: REGISTRY_PROBE_INTERVAL
+              value: {{ .Values.probeInterval | quote }}
+            - name: REGISTRY_SESSION_TTL
+              value: {{ .Values.publish.sessionTTL | quote }}
+            - name: REGISTRY_SCAN_MAX_AGE
+              value: {{ .Values.verification.maxScanAge | quote }}
+            - name: REGISTRY_HOOK_CONCURRENCY
+              value: {{ .Values.verification.hookConcurrency | int64 | quote }}
+            {{- if .Values.verification.scannerURL }}
+            - name: REGISTRY_SCANNER_URL
+              value: {{ .Values.verification.scannerURL | quote }}
+            {{- end }}
+            {{- if $rootsSecret }}
+            - name: REGISTRY_VERIFICATION_ROOTS
+              value: /etc/weftplane/registry/verification-roots
+            {{- end }}
+            {{- if .Values.verification.identity }}
+            - name: REGISTRY_VERIFICATION_IDENTITY
+              value: {{ .Values.verification.identity | quote }}
+            {{- end }}
+            - name: REGISTRY_QUOTA_PUBLISHES_PER_HOUR
+              value: {{ .Values.quotas.publishesPerHour | int64 | quote }}
+            - name: REGISTRY_QUOTA_MAX_ARTIFACT_BYTES
+              value: {{ .Values.quotas.maxArtifactBytes | int64 | quote }}
+            - name: REGISTRY_QUOTA_MAX_LAYER_BYTES
+              value: {{ .Values.quotas.maxLayerBytes | int64 | quote }}
+            - name: REGISTRY_QUOTA_MAX_LAYERS
+              value: {{ .Values.quotas.maxLayers | int64 | quote }}
+            - name: REGISTRY_QUOTA_MAX_OPEN_SESSIONS
+              value: {{ .Values.quotas.maxOpenSessions | int64 | quote }}
+            - name: REGISTRY_JOBS_ENABLED
+              value: {{ .Values.jobs.enabled | quote }}
+            - name: REGISTRY_JOB_TICK_INTERVAL
+              value: {{ .Values.jobs.tickInterval | quote }}
+            - name: REGISTRY_EXPIRY_INTERVAL
+              value: {{ .Values.jobs.expiryInterval | quote }}
+            - name: REGISTRY_RETENTION_INTERVAL
+              value: {{ .Values.jobs.retentionInterval | quote }}
+            - name: REGISTRY_RECONCILE_INTERVAL
+              value: {{ .Values.jobs.reconcileInterval | quote }}
+            - name: REGISTRY_RESCAN_INTERVAL
+              value: {{ .Values.jobs.rescanInterval | quote }}
+            - name: REGISTRY_AUDIT_INTERVAL
+              value: {{ .Values.jobs.auditInterval | quote }}
+            - name: REGISTRY_RESCAN_AGE
+              value: {{ .Values.jobs.rescanAge | quote }}
+            - name: REGISTRY_SCAN_BUDGET
+              value: {{ .Values.jobs.scanBudget | int64 | quote }}
+          {{- if $rootsSecret }}
+          volumeMounts:
+            - name: verification-roots
+              mountPath: /etc/weftplane/registry/verification-roots
+              readOnly: true
+          {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.containerPort }}
+              containerPort: {{ .Values.containerPort | int64 }}
               protocol: TCP
           livenessProbe:
             httpGet:
@@ -105,3 +193,10 @@ spec:
                 - ALL
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      {{- if $rootsSecret }}
+      volumes:
+        - name: verification-roots
+          secret:
+            secretName: {{ $rootsSecret | quote }}
+            defaultMode: 0444
+      {{- end }}

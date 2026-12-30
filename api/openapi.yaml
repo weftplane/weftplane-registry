@@ -15,6 +15,9 @@ info:
     Reads are visibility-scoped to the caller's workspace plus active grants
     plus globally verified/featured artifacts. Not-found responses are
     byte-identical for absent and invisible resources (no existence oracle).
+    Verification metadata covers cosign signatures, SBOM attachments, SLSA
+    provenance validation, and normalized Trivy scan summaries. Prometheus
+    metrics are exposed at /metrics.
 servers:
   - url: http://localhost:8080
 tags:
@@ -51,6 +54,21 @@ paths:
               schema: { type: string, enum: [ok] }
         "503":
           $ref: "#/components/responses/BackendDown"
+  /metrics:
+    get:
+      tags: [health]
+      summary: Prometheus metrics
+      description: |
+        Process-local Prometheus text exposition: search duration histogram,
+        publish sessions by state, degraded-mode gauge, quota rejections, and
+        verification results by cosign status.
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Metrics in Prometheus text format
+          content:
+            text/plain:
+              schema: { type: string }
 
   /v1/search:
     get:
@@ -107,6 +125,26 @@ paths:
               schema: { $ref: "#/components/schemas/VersionPage" }
         default: { $ref: "#/components/responses/Problem" }
 
+  /v1/artifacts/{artifactId}/versions/{version}:
+    get:
+      tags: [catalog]
+      summary: Version detail
+      description: |
+        Returns one version with its channel tags. Visibility and tombstone
+        rules match the version list: invisible artifacts and tombstoned
+        versions are byte-identical 404 not-found.
+      operationId: getVersion
+      parameters:
+        - { $ref: "#/components/parameters/ArtifactId" }
+        - { $ref: "#/components/parameters/Version" }
+      responses:
+        "200":
+          description: Version detail
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Version" }
+        default: { $ref: "#/components/responses/Problem" }
+
   /v1/artifacts/{artifactId}/versions/{version}/verification:
     get:
       tags: [catalog]
@@ -135,7 +173,10 @@ paths:
         Publisher/admin in the path workspace only. Parses the descriptor
         strictly, resolves referrals scoped to the publishing workspace,
         enforces publish quotas (429 carries Retry-After and quotaKey), and
-        returns the session plus push plan. 30-minute TTL.
+        returns the session plus push plan. `pushPlan.repo` is a host-ful
+        repository reference (`<backend-external-host>/<backend-ns>/weftplane/<type>/<name>`)
+        for operator/CLI consumers; backend adapter paths remain host-less.
+        Session TTL defaults to 30 minutes (configurable via REGISTRY_SESSION_TTL).
       operationId: createPublishSession
       parameters:
         - { $ref: "#/components/parameters/WorkspacePath" }
@@ -150,6 +191,55 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionCreateResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
+  /v1/workspaces/{ws}/publish/stage:
+    post:
+      tags: [publish]
+      summary: Stage an artifact inline (validate + manifest in one request)
+      description: |
+        Publisher/admin in the path workspace only; degraded mode returns 503
+        backend-unavailable, as does a backend whose external host cannot be
+        initialized (for ECR the token refresh `proxyEndpoint`, unless
+        REGISTRY_BACKEND_EXTERNAL_HOST is set). Accepts the C3 descriptor plus
+        base64-encoded layers (strict JSON body cap 32 MiB, trailing data after
+        the first JSON value rejected). Validation reuses the publish session
+        rules (descriptor shape, channel tags, quotas, workspace backend
+        mapping, workspace-scoped referrals). Layers must be allowed for the
+        type, unique by media type, strictly base64-encoded, within
+        `min(workspace maxLayerBytes, C3 per-media-type cap)`, include all
+        required layers, and fit the workspace `maxArtifactBytes` with the
+        descriptor; workspace quota caps return 429 quota-exceeded with
+        `quotaKey` (`max_layers`, `max_layer_bytes`, `max_artifact_bytes`) and
+        `Retry-After`. Manifest layers are ordered canonically (readme first,
+        then instructions, license, evals, assets). Agent artifacts require
+        `descriptor.spec.instructionsDigest` to equal the SHA-256 of the
+        decoded instructions layer. A version tag already pointing at a
+        different manifest returns 409 version-conflict before any session is
+        created. Otherwise the Registry creates the session row first (a store
+        failure leaves no backend blobs), pushes the descriptor config,
+        layers, and a digest-only manifest (no version/channel tags), then
+        marks the session `validated` (a push failure marks it `failed`).
+        Denials and failures are audited. With `Idempotency-Key`, a retry with
+        a byte-identical payload replays the stored 201 `{session,report}`
+        without creating a new session or bumping usage/audit; reusing the key
+        with a different payload returns 409 idempotency-conflict. Commit the
+        session to push tags.
+      operationId: stagePublishInline
+      parameters:
+        - { $ref: "#/components/parameters/WorkspacePath" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StageRequest" }
+      responses:
+        "201":
+          description: Artifact staged and session created (state validated; replay returns the stored response)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StageResponse" }
         default: { $ref: "#/components/responses/Problem" }
 
   /v1/publish/sessions/{id}:
@@ -190,7 +280,9 @@ paths:
         Publisher/admin. Verifies the manifest exists in the backend at the
         reported digest, that its config blob matches the session spec
         digest, reconciles the manifest against the C3 spec (§3.4-§3.5), and
-        checks blob presence plus layer/total quotas. Moves validating -> validated.
+        checks blob presence plus layer/total quotas (workspace caps return
+        429 quota-exceeded with `quotaKey` and `Retry-After`). Moves
+        validating -> validated.
       operationId: attachPublishManifest
       parameters:
         - { $ref: "#/components/parameters/SessionId" }
@@ -213,10 +305,14 @@ paths:
       summary: Commit the version (publish step 3)
       description: |
         Publisher/admin. Pushes the immutable version tag then channel tags
-        via the adapter, commits the catalog row (arbiter), records the
-        cosign verification hook, and marks the session committed. Supports
-        Idempotency-Key replay (same status + body). 409 version-conflict
-        carries the existing digest.
+        via the adapter, commits the catalog row (arbiter), runs the
+        verification hook (cosign, SBOM, provenance, scan attachment or
+        configured scanner) synchronously and marks the session committed.
+        Expired sessions are rejected. Supports Idempotency-Key replay: a
+        retry with a byte-identical request payload replays the stored 201
+        status and body; reusing the key with a different payload returns 409
+        idempotency-conflict. 422 validation-failed when the workspace has no
+        backend mapping. 409 version-conflict carries the existing digest.
       operationId: commitPublishSession
       parameters:
         - { $ref: "#/components/parameters/SessionId" }
@@ -251,7 +347,17 @@ paths:
     post:
       tags: [curation]
       summary: Transition curation status
-      description: Role gate (S-reg-3.7) and graph gate before preconditions; 422 carries policy-pending / validation-failed.
+      description: |
+        Role gate (S-reg-3.7) and graph gate before preconditions; 422 carries
+        policy-pending / validation-failed. Promotion to verified/featured
+        requires cosign status verified, policy_state clear, and a fresh Trivy
+        scan (attached scan summary younger than REGISTRY_SCAN_MAX_AGE, default
+        7d; when REGISTRY_SCANNER_URL is configured a fresh scan is triggered
+        and the transition gates on its completion). Without
+        REGISTRY_SCANNER_URL, publisher-supplied `.scan` attachments are
+        trusted as the scan source and a missing `scanned_at` defaults to
+        ingestion time (`now`), so freshness reflects ingestion time; scans
+        dated more than 5 minutes ahead of the clock are rejected.
       operationId: transitionCuration
       parameters:
         - { $ref: "#/components/parameters/ArtifactId" }
@@ -329,7 +435,9 @@ paths:
       description: |
         Any role. Exactly one of version/digest/channel. Deployers resolve
         through read-or-deploy visibility. 410 tombstoned carries reason and
-        tombstonedBy.
+        tombstonedBy. In degraded catalog-only mode lazy external-host discovery
+        is skipped, so repo is host-less only if no external host was configured
+        or previously learned.
       operationId: resolve
       parameters:
         - { $ref: "#/components/parameters/Type" }
@@ -359,9 +467,9 @@ paths:
       tags: [resolution]
       summary: Mint pull credentials for a resolved artifact
       description: |
-        Any role; gated off in degraded mode. Distribution-class backends
-        return mode=platform-managed with a 15-minute expiry; ECR/Harbor
-        adapters mint native short-lived tokens.
+        Any role; gated off in degraded mode. All configured backends
+        (memory, distribution, GHCR, Harbor, ECR) return mode=platform-managed
+        with a 15-minute expiry; native scoped token minting is not implemented.
       operationId: pullCredentials
       requestBody:
         required: true
@@ -454,6 +562,31 @@ paths:
               schema: { $ref: "#/components/schemas/PolicyStateResponse" }
         default: { $ref: "#/components/responses/Problem" }
 
+  /v1/admin/workspaces/{workspaceId}:
+    put:
+      tags: [admin]
+      summary: Upsert a workspace backend mapping
+      description: |
+        Admin role with Core service identity only (X-Weftplane-Service: core).
+        `name` is the backend namespace and must match the Core workspace slug
+        pattern; `displayName` defaults to `name`. The stored backendKind is
+        the registry backend selector (distribution for memory/dev).
+      operationId: upsertWorkspace
+      parameters:
+        - { $ref: "#/components/parameters/WorkspaceId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkspaceUpsertRequest" }
+      responses:
+        "200":
+          description: Workspace mapping stored
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkspaceUpsertResponse" }
+        default: { $ref: "#/components/responses/Problem" }
+
 components:
   securitySchemes:
     forwardedContext:
@@ -476,6 +609,12 @@ components:
       in: path
       required: true
       description: Workspace UUID; must equal the forwarded X-Weftplane-Workspace-Id (403 otherwise).
+      schema: { type: string, format: uuid }
+    WorkspaceId:
+      name: workspaceId
+      in: path
+      required: true
+      description: Workspace UUID.
       schema: { type: string, format: uuid }
     Version:
       name: version
@@ -528,7 +667,7 @@ components:
       description: Present and set to catalog-only while the OCI backend is unreachable; writes return 503.
       schema: { type: string, enum: [catalog-only] }
     Retry-After:
-      description: Seconds until the publish rate window resets (or 300 for open-session cap).
+      description: Seconds until the publish rate window resets (or 300 for open-session and layer/artifact quota caps).
       schema: { type: string }
     X-Weftplane-Workspace-Id:
       description: Forwarded workspace UUID.
@@ -588,12 +727,12 @@ components:
         type:
           type: string
           format: uri-reference
-          description: One of the registry problem slugs, e.g. https://weftplane.io/problems/registry/not-found.
+          description: One of the registry problem slugs, e.g. https://weftplane.io/problems/registry/not-found, version-conflict, or idempotency-conflict.
         title: { type: string }
         status: { type: integer, minimum: 400, maximum: 599 }
         detail: { type: string }
         existingDigest: { $ref: "#/components/schemas/Digest" }
-        quotaKey: { type: string, enum: [publishes_per_hour, max_open_sessions] }
+        quotaKey: { type: string, enum: [publishes_per_hour, max_open_sessions, max_layers, max_layer_bytes, max_artifact_bytes] }
         stage: { type: string, enum: [shape, referrals] }
         report: { $ref: "#/components/schemas/ReferralReport" }
         errors:
@@ -715,8 +854,15 @@ components:
           type: object
           properties:
             digest: { type: string }
-            status: { type: string, enum: [present, absent, invalid] }
-        scan: { description: Scan summary JSON (scanned_at freshness feeds §5.3 preconditions). }
+            status:
+              type: string
+              enum: [verified, untrusted, invalid, absent]
+              description: Result of DSSE/Sigstore-bundle SLSA provenance validation against configured roots.
+        scan:
+          description: Normalized, redacted scan summary JSON (scanned_at freshness feeds §5.3 preconditions); null when no scan has been recorded. Without REGISTRY_SCANNER_URL, `.scan` attachments are trusted and a missing scanned_at is normalized to ingestion time.
+          oneOf:
+            - type: object
+            - type: "null"
         verifiedAt: { type: string, format: date-time }
     CurationStatus:
       type: string
@@ -793,7 +939,7 @@ components:
         scope: { type: string, enum: [read, deploy] }
     SessionState:
       type: string
-      enum: [validating, validated, committed, failed]
+      enum: [validating, validated, committed, failed, expired]
     Session:
       type: object
       required: [id, workspaceId, artifactKey, version, state, specDigest, requestedBy, createdAt, expiresAt]
@@ -831,7 +977,7 @@ components:
       type: object
       required: [repo, versionTag, maxArtifactBytes, maxLayerBytes, maxLayers]
       properties:
-        repo: { type: string, description: "<backend-ns>/weftplane/<type>/<name> (C3 §3.3)" }
+        repo: { type: string, description: "Host-ful repo reference <backend-external-host>/<backend-ns>/weftplane/<type>/<name>; adapter paths remain host-less (C3 §3.3)" }
         versionTag: { type: string, pattern: "^v" }
         channels: { type: array, items: { type: string } }
         maxArtifactBytes: { type: integer }
@@ -844,6 +990,35 @@ components:
         session: { $ref: "#/components/schemas/Session" }
         report: { $ref: "#/components/schemas/PublishReport" }
         pushPlan: { $ref: "#/components/schemas/PushPlan" }
+    StageLayer:
+      type: object
+      required: [mediaType, contentBase64]
+      properties:
+        mediaType: { type: string, description: "C3 layer media type allowed for the artifact type" }
+        contentBase64: { type: string, format: byte, description: "Strict standard base64 of the layer content (no CR/LF)" }
+    StageRequest:
+      type: object
+      required: [type, name, version, descriptor, layers]
+      properties:
+        type: { $ref: "#/components/schemas/ArtifactType" }
+        name: { $ref: "#/components/schemas/ArtifactName" }
+        version: { $ref: "#/components/schemas/Semver" }
+        descriptor:
+          description: C3 descriptor envelope (see api/schemas/<type>.v1.json); name/version must match the request and, for agents, instructionsDigest must match the instructions layer.
+        layers:
+          type: array
+          maxItems: 8
+          items: { $ref: "#/components/schemas/StageLayer" }
+        channels:
+          type: array
+          description: Channel names (channel-<name> tags pushed at commit).
+          items: { type: string }
+    StageResponse:
+      type: object
+      required: [session, report]
+      properties:
+        session: { $ref: "#/components/schemas/Session" }
+        report: { $ref: "#/components/schemas/PublishReport" }
     ManifestAttachRequest:
       type: object
       required: [manifestDigest]
@@ -899,7 +1074,7 @@ components:
         versionId: { type: string, format: uuid }
         version: { $ref: "#/components/schemas/Semver" }
         digest: { $ref: "#/components/schemas/Digest" }
-        repo: { type: string, description: "<backend-external-host>/<backend-ns>/weftplane/<type>/<name>; host-ful for operator/CLI consumers" }
+        repo: { type: string, description: "<backend-external-host>/<backend-ns>/weftplane/<type>/<name>; host-ful for operator/CLI consumers, except degraded catalog-only resolves when no external host was configured or previously learned" }
         manifestMediaType: { type: string }
         policyState: { $ref: "#/components/schemas/PolicyState" }
         resolvedTag: { type: string, description: channel-<name> when resolved via channel }
@@ -979,3 +1154,22 @@ components:
       properties:
         versionId: { type: string, format: uuid }
         policyState: { $ref: "#/components/schemas/PolicyState" }
+    WorkspaceUpsertRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: Workspace slug and backend namespace.
+          pattern: "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$"
+        displayName:
+          type: string
+          maxLength: 128
+    WorkspaceUpsertResponse:
+      type: object
+      required: [workspaceId, displayName, backendNs, backendKind]
+      properties:
+        workspaceId: { type: string, format: uuid }
+        displayName: { type: string }
+        backendNs: { type: string }
+        backendKind: { type: string, enum: [ghcr, harbor, ecr, distribution] }

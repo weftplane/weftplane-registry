@@ -505,9 +505,9 @@ func TestOpenAPISpecParses(t *testing.T) {
 	if !ok {
 		t.Fatal("api/openapi.yaml has no paths mapping")
 	}
-	// 15 /v1 paths + /healthz + /readyz.
-	if len(paths) != 17 {
-		t.Errorf("openapi.yaml has %d paths, want 17", len(paths))
+	// 18 /v1 paths + /healthz + /readyz + /metrics.
+	if len(paths) != 21 {
+		t.Errorf("openapi.yaml has %d paths, want 21", len(paths))
 	}
 	if _, ok := doc["components"].(map[string]any); !ok {
 		t.Error("api/openapi.yaml has no components section")
