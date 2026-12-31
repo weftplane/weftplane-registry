@@ -1,3 +1,9 @@
+{{- include "weftplane-registry.validateDigest" (dict "name" "image.digest" "value" .Values.image.digest) }}
+{{- $imageTag := .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}
+{{- $backendURL := .Values.backend.url | default "" }}
+{{- if and .Values.embedded.enabled (not $backendURL) }}
+{{- $backendURL = "http://weftplane-oci:5000" }}
+{{- end }}
 {{- $rootsSecret := include "weftplane-registry.verificationRootsSecret" . }}
 apiVersion: apps/v1
 kind: Deployment
@@ -29,7 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "weftplane-registry.imageRef" (dict "repository" .Values.image.repository "tag" $imageTag "digest" .Values.image.digest) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             # Container defaults to :9443; the T0 profile pins :8080 here so
@@ -38,9 +44,9 @@ spec:
               value: {{ .Values.containerPort | int64 | quote }}
             - name: REGISTRY_BACKEND_KIND
               value: {{ .Values.backend.kind | quote }}
-            {{- if .Values.backend.url }}
+            {{- if $backendURL }}
             - name: REGISTRY_BACKEND_URL
-              value: {{ .Values.backend.url | quote }}
+              value: {{ $backendURL | quote }}
             {{- end }}
             {{- if .Values.backend.externalHost }}
             - name: REGISTRY_BACKEND_EXTERNAL_HOST

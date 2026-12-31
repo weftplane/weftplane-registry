@@ -122,6 +122,11 @@ jobs:
             echo 'identity-only verification roots should fail rendering'
             exit 1
           fi
+          if helm template weftplane-registry chart \
+            --set-json networkPolicy.enabled=null >/dev/null 2>&1; then
+            echo 'null networkPolicy.enabled should fail rendering'
+            exit 1
+          fi
       - name: Assert default quota and NetworkPolicy rendering
         run: |
           set -euo pipefail
@@ -142,6 +147,58 @@ jobs:
           fi
           grep -q 'kind: NetworkPolicy' /tmp/registry-default.yaml
           grep -q 'app.kubernetes.io/name: weftplane-postgres' /tmp/registry-default.yaml
+      - name: Assert embedded OCI rendering and hardening
+        run: |
+          set -euo pipefail
+          helm template weftplane-registry chart >/tmp/registry-default.yaml
+          if grep -qE '^  name: weftplane-oci$' /tmp/registry-default.yaml; then
+            echo 'embedded disabled but rendered weftplane-oci object'
+            exit 1
+          fi
+          if helm template weftplane-registry chart \
+            --set embedded.enabled=true --set backend.kind=memory >/dev/null 2>&1; then
+            echo 'embedded.enabled=true with backend.kind=memory should fail rendering'
+            exit 1
+          fi
+          helm template weftplane-registry chart \
+            --set embedded.enabled=true --set backend.kind=distribution \
+            --show-only templates/oci-registry.yaml >/tmp/registry-embedded.yaml
+          for want in \
+            'kind: Deployment' \
+            'kind: Service' \
+            'kind: PersistentVolumeClaim' \
+            'type: RollingUpdate' \
+            'maxSurge: 0' \
+            'maxUnavailable: 1' \
+            'helm.sh/resource-policy: keep' \
+            'automountServiceAccountToken: false' \
+            'runAsNonRoot: true' \
+            'runAsUser: 65534' \
+            'runAsGroup: 65534' \
+            'fsGroup: 65534' \
+            'type: RuntimeDefault' \
+            'allowPrivilegeEscalation: false' \
+            'readOnlyRootFilesystem: true' \
+            'mountPath: /tmp' \
+            'mountPath: /var/lib/registry'; do
+            grep -q "$want" /tmp/registry-embedded.yaml
+          done
+          helm template weftplane-registry chart \
+            --set embedded.enabled=true --set backend.kind=distribution \
+            --show-only templates/oci-networkpolicy.yaml >/tmp/registry-oci-np.yaml
+          grep -q 'kind: NetworkPolicy' /tmp/registry-oci-np.yaml
+          grep -q 'name: weftplane-registry-oci-networkpolicy' /tmp/registry-oci-np.yaml
+          grep -q 'app.kubernetes.io/name: weftplane-oci' /tmp/registry-oci-np.yaml
+          if grep -q 'weftplane-registry-oci-networkpolicy' /tmp/registry-default.yaml; then
+            echo 'embedded disabled but rendered OCI NetworkPolicy'
+            exit 1
+          fi
+          if helm template weftplane-registry chart \
+            --set embedded.enabled=true --set backend.kind=distribution \
+            --set networkPolicy.enabled=false | grep -q 'kind: NetworkPolicy'; then
+            echo 'networkPolicy.enabled=false still rendered NetworkPolicy'
+            exit 1
+          fi
 
   docker-build:
     # Build (no push) so Dockerfile breakage cannot survive green CI

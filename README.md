@@ -16,12 +16,18 @@ and the [Registry design](docs/design-registry.md).
 
 ## Status
 
-Latest tagged release: **v1.0.3** (2026-12-30). The checked-in chart declares
-**1.0.3** in `chart/Chart.yaml` (`appVersion: "1.0.3"`), matching the published
-OCI chart **1.0.3**; a checkout install renders image `v1.0.3`. The platform
-umbrella chart (v1.2.4) still pins the registry component at the previous
-**1.0.2** release, and [CHANGELOG.md](CHANGELOG.md) covers releases through
-v1.0.3.
+Latest tagged release: **v1.0.4** (2026-12-31). The checked-in chart declares
+**1.0.4** in `chart/Chart.yaml` (`appVersion: "1.0.4"`), matching the published
+OCI chart **1.0.4**; a checkout install renders image `v1.0.4`. The platform
+umbrella chart (v1.2.6) pins the registry component at **1.0.4**, and
+[CHANGELOG.md](CHANGELOG.md) covers releases through v1.0.4.
+
+The `ghcr.io/weftplane/weftplane-registry` image and the `weftplane-registry`
+OCI chart are keyless cosign-signed. Images carry SPDX JSON SBOM and SLSA-lite
+provenance attestations (verified in-workflow), and each release creates a
+GitHub release with the chart package attached; both come from the shared
+`component-release.yml` workflow in `weftplane/weftplane`, which requires a
+successful `ci.yml` push run on `main` for the tagged commit before publishing.
 
 The registry provides the C2 REST surface (publish sessions plus inline
 staging, catalog/version/verification reads, search, resolve, pull
@@ -49,6 +55,38 @@ NetworkPolicy. Native pull-credential minting is not implemented: all
 backends return `mode=platform-managed`. See
 [docs/design-registry.md](docs/design-registry.md) for the design and the
 as-built notes.
+
+### Embedded OCI registry
+
+The chart can render the embedded `distribution` registry used as the
+platform's OCI backend; this ownership moved here from the umbrella chart's
+`ociRegistry` template. Set `embedded.enabled=true` with
+`backend.kind=distribution` (rendering fails for any other backend kind). The
+chart renders Deployment, Service, and PVC named `weftplane-oci` (Service port
+`5000`) with the existing labels `app.kubernetes.io/name: weftplane-oci` and
+`app.kubernetes.io/instance: <release>`, so existing clusters adopt the objects
+in place when the umbrella removes its template. When `networkPolicy.enabled`
+is also true it renders `weftplane-registry-oci-networkpolicy` for those pods:
+ingress TCP 5000 only from the registry pod and
+`networkPolicy.ociIngressPeers`, egress DNS only (additive to the umbrella's
+`<release>-oci-networkpolicy`). When `backend.url` is empty,
+`embedded.enabled=true` defaults the registry Deployment's
+`REGISTRY_BACKEND_URL` to `http://weftplane-oci:5000`. The embedded image
+defaults to `registry:2.8.3` pinned by its multi-arch index digest
+(`embedded.image.digest`). The embedded workload is hardened: it runs as
+non-root UID/GID `65534` (`fsGroup: 65534`) with a read-only root filesystem,
+dropped capabilities (`ALL`), `RuntimeDefault` seccomp, no service-account
+token, a `/tmp` `emptyDir`, and a single-writer rollout (`maxSurge: 0`,
+`maxUnavailable: 1`) that does not create the replacement pod until the old one
+is marked unavailable, so a rollout normally does not run two pods against its
+`ReadWriteOnce` PVC (old-pod termination can still overlap briefly, and pods
+created outside the Deployment are not prevented from mounting it). The `weftplane-oci` PVC carries `helm.sh/resource-policy: keep`, so
+`helm uninstall` retains registry data (delete the PVC manually to start
+fresh); CSI drivers that do not honor `fsGroup` may require a pre-chowned
+volume. `image.digest` and `embedded.image.digest` accept
+`sha256:<64 lowercase hex>` (validated at render) and render as
+`repository:tag@digest`. See [chart/README.md](chart/README.md) for values and
+the migration notes.
 
 ## Documentation
 

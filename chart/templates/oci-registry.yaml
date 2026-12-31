@@ -1,0 +1,142 @@
+{{- if .Values.embedded.enabled }}
+{{- $kind := .Values.backend.kind | default "" }}
+{{- if ne $kind "distribution" }}
+{{- fail (printf "embedded.enabled=true requires backend.kind=distribution (got %q)" $kind) }}
+{{- end }}
+{{- include "weftplane-registry.validateDigest" (dict "name" "embedded.image.digest" "value" .Values.embedded.image.digest) }}
+{{- $reg := .Values.embedded }}
+{{- $image := include "weftplane-registry.imageRef" (dict "repository" $reg.image.repository "tag" $reg.image.tag "digest" $reg.image.digest) }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: weftplane-oci
+  labels:
+    app.kubernetes.io/name: weftplane-oci
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: weftplane-oci
+    app.kubernetes.io/instance: {{ .Release.Name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: weftplane-oci
+  labels:
+    app.kubernetes.io/name: weftplane-oci
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  replicas: 1
+  strategy:
+    # Single-writer rollout for the RWO PVC: maxSurge 0 prevents the replacement
+    # pod from being created until the old one is marked unavailable (old-pod
+    # termination can still overlap briefly). type Recreate would fail Helm 4
+    # server-side apply upgrades from the API-defaulted RollingUpdate strategy.
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: weftplane-oci
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: weftplane-oci
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false # distribution registry makes no API calls
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: registry
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $reg.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+          env:
+            - name: REGISTRY_HTTP_ADDR
+              value: ":5000"
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /v2/
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml $reg.resources | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if $reg.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: weftplane-oci
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- if $reg.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: weftplane-oci
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/name: weftplane-oci
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if $reg.persistence.storageClassName }}
+  storageClassName: {{ $reg.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $reg.persistence.size }}
+{{- end }}
+{{- end }}

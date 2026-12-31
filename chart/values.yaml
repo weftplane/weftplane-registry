@@ -7,6 +7,9 @@ replicaCount: 1
 image:
   repository: ghcr.io/weftplane/weftplane-registry
   tag: "" # defaults to v-prefixed .Chart.AppVersion
+  # Optional content digest pin (sha256:<64 lowercase hex>); rendered as
+  # repository:tag@digest when set.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -78,6 +81,36 @@ backend:
     tokenEndpoint: ""
     existingSecret: ""
 
+# Embedded OCI distribution registry (formerly owned by the umbrella chart's
+# `ociRegistry` template). Disabled by default; enable only with
+# backend.kind=distribution. When enabled and backend.url is empty the registry
+# Deployment defaults REGISTRY_BACKEND_URL to http://weftplane-oci:5000.
+# Resource names/labels are fixed to match existing umbrella-created objects.
+# The pod runs as non-root 65534 (fsGroup 65534) with a read-only rootfs,
+# dropped capabilities, RuntimeDefault seccomp, no SA token, and a
+# single-writer rollout (maxSurge 0, maxUnavailable 1) that does not start the
+# replacement pod before the old one is unavailable, for the RWO PVC;
+# PVC weftplane-oci is retained on uninstall (resource-policy keep).
+embedded:
+  enabled: false
+  image:
+    repository: registry
+    tag: "2.8.3"
+    # Multi-arch OCI index digest for registry:2.8.3; clear to follow a tag or
+    # set a different digest.
+    digest: "sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+    pullPolicy: IfNotPresent
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClassName: ""
+    # CSI drivers that do not honor fsGroup may need a volume pre-chowned to
+    # 65534 (see chart/README.md). The PVC is kept on uninstall; delete it
+    # manually before reinstalling if you want fresh data.
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 512Mi}
+
 postgres:
   # Postgres DSN for the registry schema (migrations/001_registry_schema.sql
   # must be applied). Example dev DSN (marked, see platform dev manifests):
@@ -135,11 +168,22 @@ jobs:
 
 networkPolicy:
   enabled: true
-  # Default allowlist (§7.5): core, gate, and helm test pods may reach the
-  # Registry; egress permits DNS, Postgres, the OCI backend, scanner, and
-  # external registry TLS. The default Postgres peer matches the umbrella
-  # embedded datastore label (app.kubernetes.io/name: weftplane-postgres);
-  # override networkPolicy.egress for a differently labeled or cross-namespace
+  # Standalone embedded OCI backend (embedded.enabled=true): the chart also
+  # renders a NetworkPolicy for the weftplane-oci pods (name
+  # <fullname>-oci-networkpolicy) admitting only the registry pod on TCP 5000
+  # plus these extra NetworkPolicyPeer entries, with DNS-only egress. Rendered
+  # only when embedded.enabled and networkPolicy.enabled are true. In the
+  # umbrella the release-named weftplane-oci policy adds the gate/operator peers
+  # (NetworkPolicies are additive).
+  ociIngressPeers: []
+  # Default allowlist (§7.5): ingress admits core, gate, and helm-test pods
+  # (app.kubernetes.io/component: test); egress permits DNS, Postgres, the OCI
+  # backend, and TCP/443 to any IPv4 destination (0.0.0.0/0) for upstream
+  # OCI/ECR/scanner TLS. The :443 rule is destination-open by design, not
+  # fail-closed — narrow it via networkPolicy.egress in production. The
+  # default Postgres peer matches the umbrella embedded datastore label
+  # (app.kubernetes.io/name: weftplane-postgres); override
+  # networkPolicy.egress for a differently labeled or cross-namespace
   # Postgres. Bare podSelector peers only match pods in the release namespace;
   # add namespaceSelector rules for cross-namespace core/gate/Postgres/OCI
   # pods. Plain-HTTP scanners need an extra egress rule.

@@ -35,3 +35,26 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- .Values.verification.secretName | default "verification-roots" -}}
 {{- end -}}
 {{- end }}
+
+{{- define "weftplane-registry.validateDigest" -}}
+{{- $digest := .value | default "" | toString -}}
+{{- if $digest -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}
+{{- fail (printf "%s=%q is not a valid sha256 digest (expected sha256:<64 lowercase hex>)" .name $digest) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{- define "weftplane-registry.imageRef" -}}
+{{- $repo := .repository -}}
+{{- $tag := .tag | default "" | toString -}}
+{{- $digest := .digest | default "" | toString -}}
+{{- if $tag -}}
+{{- printf "%s:%s" $repo $tag -}}
+{{- else -}}
+{{- $repo -}}
+{{- end -}}
+{{- if $digest -}}
+{{- printf "@%s" $digest -}}
+{{- end -}}
+{{- end }}

@@ -1,0 +1,44 @@
+{{- if and .Values.embedded.enabled .Values.networkPolicy.enabled }}
+{{- $peers := list }}
+{{- $peers = append $peers (dict "podSelector" (dict "matchLabels" (include "weftplane-registry.selectorLabels" . | fromYaml))) }}
+{{- if not (kindIs "slice" .Values.networkPolicy.ociIngressPeers) }}
+{{- fail (printf "weftplane-registry: networkPolicy.ociIngressPeers must be a list of NetworkPolicyPeer maps, got %s" (kindOf .Values.networkPolicy.ociIngressPeers)) }}
+{{- end }}
+{{- range .Values.networkPolicy.ociIngressPeers }}
+{{- if not (kindIs "map" .) }}
+{{- fail (printf "weftplane-registry: networkPolicy.ociIngressPeers entries must be NetworkPolicyPeer maps, got %s" (kindOf .)) }}
+{{- end }}
+{{- $peers = append $peers . }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ printf "%s-oci-networkpolicy" (include "weftplane-registry.fullname" .) }}
+  labels:
+    {{- include "weftplane-registry.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: weftplane-oci
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- toYaml $peers | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 5000
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

@@ -2,6 +2,70 @@
 
 The artifact catalog: C2 REST API, OCI storage, and cosign verification.
 
+## v1.0.4 (2026-12-31)
+
+Release train: chart ownership of the embedded OCI distribution registry (chart/templates/oci-registry.yaml, embedded.* values, digest-pinned registry:2.8.3, hardened non-root pod, keep-annotated PVC), image.digest and embedded.image.digest pinning, chart-owned embedded OCI NetworkPolicy (chart/templates/oci-networkpolicy.yaml, ociIngressPeers), null-safe networkPolicy.enabled guard, default-egress documentation, and migration to the shared component-release.yml workflow.
+
+### Added
+
+- Embedded OCI distribution registry ownership moved into the chart
+  (`chart/templates/oci-registry.yaml`, `embedded.*` values): setting
+  `embedded.enabled=true` requires `backend.kind: distribution` (rendering
+  fails otherwise) and renders Deployment/Service/PVC `weftplane-oci` (Service
+  port 5000, `app.kubernetes.io/name: weftplane-oci` /
+  `app.kubernetes.io/instance: <release>` labels) matching the former umbrella
+  `ociRegistry` template so existing objects are adopted in place. The embedded
+  image defaults to `registry:2.8.3` pinned by the multi-arch index digest
+  `sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373`;
+  `embedded.persistence.*` and `embedded.resources` configure the PVC and pod.
+  With `embedded.enabled=true` and an empty `backend.url`, the registry
+  Deployment defaults `REGISTRY_BACKEND_URL` to `http://weftplane-oci:5000`.
+  The embedded workload is hardened: non-root UID/GID `65534` with `fsGroup:
+  65534`, `runAsNonRoot`, read-only root filesystem, `capabilities.drop:
+  ["ALL"]`, `RuntimeDefault` seccomp, `allowPrivilegeEscalation: false`,
+  `automountServiceAccountToken: false`, a `/tmp` `emptyDir`, and a
+  single-writer rollout (`maxSurge: 0`, `maxUnavailable: 1`) that starts the
+  replacement pod only after the old one is marked unavailable, for the
+  `ReadWriteOnce` PVC. The `weftplane-oci` PVC is
+  annotated `helm.sh/resource-policy: keep`, so uninstall retains registry
+  data (delete it manually to start fresh, or reuse it on reinstall); CSI
+  drivers that do not honor `fsGroup` may require a pre-chowned volume.
+- `image.digest` and `embedded.image.digest` values accept an optional
+  `sha256:<64 lowercase hex>` digest (validated at render; rendered as
+  `repository:tag@digest`).
+- Chart-owned embedded OCI NetworkPolicy
+  (`chart/templates/oci-networkpolicy.yaml`, `networkPolicy.ociIngressPeers`):
+  when `embedded.enabled` and `networkPolicy.enabled` are true the chart
+  renders `weftplane-registry-oci-networkpolicy` for the `weftplane-oci` pods
+  with ingress TCP 5000 only from the registry pod and `ociIngressPeers` and
+  egress DNS only (additive to the umbrella's `<release>-oci-networkpolicy`).
+
+### Changed
+
+- README.md, chart/README.md, and docs/design-registry.md document embedded
+  registry ownership, values, and migration from the umbrella `ociRegistry`
+  template (umbrella removes its template; resource names/labels are preserved
+  so existing objects are adopted). `networkPolicy.enabled` must be a real
+  boolean: a null or non-boolean value fails the render instead of silently
+  dropping the NetworkPolicy.
+- Default NetworkPolicy documentation now states that the egress TCP/443 rule
+  matches all IPv4 destinations (`0.0.0.0/0`) by design for upstream
+  OCI/ECR/scanner TLS (not fail-closed; narrow `networkPolicy.egress` in
+  production) and that the `app.kubernetes.io/component: test` ingress selector
+  admits Helm test pods. CI template scenarios assert the embedded workload's
+  security contexts, RollingUpdate single-writer rollout strategy (`type: RollingUpdate`, `maxSurge: 0`, `maxUnavailable: 1`), PVC `keep` annotation, and that the
+  default render emits no `weftplane-oci` Deployment/PVC.
+- **Release workflow:** `.github/workflows/release.yml` is now a thin caller of
+  the shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+  (pinned to `release-actions-v1`). Each release first waits for a successful
+  `ci.yml` push run on `main` for the tagged commit, then guards the tag
+  against the chart version, keyless cosign-sign the image with SPDX JSON
+  SBOM and SLSA-lite provenance attestations (verified in-workflow), keyless
+  cosign-sign the OCI chart, and create a GitHub release with the chart package
+  attached. The
+  design doc no longer states that signing/SBOM attestation is unwired.
+  Previously published artifacts are not retroactively signed.
+
 ## v1.0.3 (2026-12-30)
 
 ### Added
